@@ -130,6 +130,16 @@ Item {
   function open(payloadJson) {
     root.opened = true
     Qt.callLater(function() { game.focusArena() })
+    focusRetry.restart()
+  }
+
+  Timer {
+    id: focusRetry
+    interval: 60
+    repeat: false
+    onTriggered: {
+      if (root.opened) game.focusArena()
+    }
   }
 
   function close() {
@@ -148,15 +158,21 @@ Item {
 
   // ----------------------------------------------------------------- window
 
-  PanelWindow {
+  OverlayWindow {
     id: panel
-    visible: root.opened
-    anchors { top: true; bottom: true; left: true; right: true }
-    color: Qt.rgba(0, 0, 0, 0.36)
+    shown: root.opened
     WlrLayershell.namespace: "omarchy-slither"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
-    exclusionMode: ExclusionMode.Ignore
+
+    onContentRevealedChanged: {
+      if (contentRevealed && root.opened) {
+        game.focusArena()
+      }
+    }
+
+    Rectangle {
+      anchors.fill: parent
+      color: Qt.rgba(0, 0, 0, 0.36)
+    }
 
     // Clicking outside the cabinet pauses and dismisses the overlay.
     MouseArea {

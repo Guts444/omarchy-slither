@@ -6,8 +6,9 @@ import "engine/config.mjs" as Config
 import "engine/gameEngine.mjs" as Engine
 import "engine/renderer.mjs" as Renderer
 
-FocusScope {
+Item {
   id: root
+  focus: true
 
   property bool autoRun: false
 
@@ -95,10 +96,13 @@ FocusScope {
   property bool hudBoosting: false
   property bool hudCanBoost: true
   property real hudBoostRatio: 1.0
-  property var leaderboardRows: []
-  property var killFeedRows: []
   property var summaryData: null
   property bool isNewBest: false
+  property real _lastDt: 1 / 60
+  property var _cachedTheme: null
+
+  ListModel { id: leaderboardModel }
+  ListModel { id: killFeedModel }
 
   // Input state
   property real pointerAngle: 0
@@ -109,6 +113,8 @@ FocusScope {
   property bool keyLeft: false
   property bool keyRight: false
   property bool useKeyboardSteer: false
+  property real _lastMouseX: -1
+  property real _lastMouseY: -1
   property int _minimapCounter: 0
   property int _hudCounter: 0
 
@@ -140,7 +146,8 @@ FocusScope {
   }
 
   function focusArena() {
-    root.forceActiveFocus()
+    nameField.focus = false
+    keyCatcher.forceActiveFocus()
   }
 
   function pauseIfPlaying() {
@@ -170,6 +177,8 @@ FocusScope {
     root.isNewBest = false
     root.preferencesChanged(cleanName, root.selectedDifficultyId, root.selectedSkinId)
     resetInputs()
+    _lastMouseX = -1
+    _lastMouseY = -1
     _renderer.resetCamera()
     _engine.startNewGame({
       playerName: cleanName,
@@ -178,7 +187,7 @@ FocusScope {
     })
     _latestState = _engine.getState()
     syncHudFromState(_latestState)
-    root.forceActiveFocus()
+    focusArena()
   }
 
   function togglePause() {
@@ -188,7 +197,7 @@ FocusScope {
       resetInputs()
       _latestState = _engine.getState()
       syncHudFromState(_latestState)
-      root.forceActiveFocus()
+      focusArena()
     }
   }
 
@@ -198,7 +207,7 @@ FocusScope {
       _engine.setPaused(false)
       _latestState = _engine.getState()
       syncHudFromState(_latestState)
-      root.forceActiveFocus()
+      focusArena()
     }
   }
 
@@ -214,7 +223,7 @@ FocusScope {
     _engine.startAttractMode({ difficultyId: root.selectedDifficultyId })
     _latestState = _engine.getState()
     syncHudFromState(_latestState)
-    root.forceActiveFocus()
+    focusArena()
   }
 
   function selectDifficulty(diffId) {
@@ -248,6 +257,7 @@ FocusScope {
   function stepFrame(frameTime) {
     if (!_engine || !_renderer) return
     var dt = (isFinite(frameTime) && frameTime > 0) ? Math.min(frameTime, 0.05) : (1 / 60)
+    root._lastDt = dt
 
     if (_engine.mode === "playing") {
       _engine.setPlayerInput({
@@ -276,14 +286,14 @@ FocusScope {
       }
     }
 
-    _hudCounter = (_hudCounter + 1) % 6
+    _hudCounter = (_hudCounter + 1) % 10
     if (_hudCounter === 0 || state.mode !== root.mode) {
       syncHudFromState(state)
     }
 
     arenaCanvas.requestPaint()
 
-    _minimapCounter = (_minimapCounter + 1) % 3
+    _minimapCounter = (_minimapCounter + 1) % 4
     if (_minimapCounter === 0 && (state.mode === "playing" || state.mode === "paused")) {
       minimapCanvas.requestPaint()
     }
@@ -312,8 +322,28 @@ FocusScope {
       }
     }
     root.hudRank = Math.max(1, rank)
-    root.leaderboardRows = lb.slice(0, 5)
 
+    // Update leaderboard ListModel in-place (avoids Repeater delegate churn!)
+    var topN = Math.min(5, lb.length)
+    for (var r = 0; r < topN; r++) {
+      var row = lb[r]
+      var entry = {
+        rank: row.rank || (r + 1),
+        name: String(row.name || ""),
+        score: Math.floor(row.score || 0),
+        isPlayer: Boolean(row.isPlayer)
+      }
+      if (r < leaderboardModel.count) {
+        leaderboardModel.set(r, entry)
+      } else {
+        leaderboardModel.append(entry)
+      }
+    }
+    while (leaderboardModel.count > topN) {
+      leaderboardModel.remove(leaderboardModel.count - 1)
+    }
+
+    // Update kill feed ListModel in-place
     var kf = state.killFeed || []
     var recent = []
     var now = state.time || 0
@@ -322,7 +352,25 @@ FocusScope {
         recent.push(kf[j])
       }
     }
-    root.killFeedRows = recent
+    for (var k = 0; k < recent.length; k++) {
+      var item = recent[k]
+      var kfEntry = {
+        reason: String(item.reason || ""),
+        killerName: String(item.killerName || ""),
+        victimName: String(item.victimName || ""),
+        killerIsPlayer: Boolean(item.killerIsPlayer),
+        victimIsPlayer: Boolean(item.victimIsPlayer)
+      }
+      if (k < killFeedModel.count) {
+        killFeedModel.set(k, kfEntry)
+      } else {
+        killFeedModel.append(kfEntry)
+      }
+    }
+    while (killFeedModel.count > recent.length) {
+      killFeedModel.remove(killFeedModel.count - 1)
+    }
+
     root.summaryData = state.summary || null
   }
 
@@ -335,76 +383,109 @@ FocusScope {
 
   // --------------------------------------------------------------- keyboard
 
-  Keys.onPressed: function(event) {
-    if (nameField.activeFocus) {
+  // Always-visible dedicated key catcher so Wayland focus never lands on a hidden TextInput.
+  Item {
+    id: keyCatcher
+    anchors.fill: parent
+    focus: true
+    Keys.priority: Keys.BeforeItem
+
+    onActiveFocusChanged: {
+      if (!activeFocus) root.resetInputs()
+    }
+
+    Keys.onPressed: function(event) {
+      if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
+        root.keyUp = true; root.useKeyboardSteer = true; event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
+        root.keyDown = true; root.useKeyboardSteer = true; event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
+        root.keyLeft = true; root.useKeyboardSteer = true; event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
+        root.keyRight = true; root.useKeyboardSteer = true; event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Shift) {
+        root.keyBoost = true; event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Space && root.mode === "playing") {
+        root.keyBoost = true; event.accepted = true; return
+      }
+
+      if (event.isAutoRepeat) {
+        event.accepted = true
+        return
+      }
+
       if (event.key === Qt.Key_Escape) {
-        root.forceActiveFocus()
-        event.accepted = true
-      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-        root.startRun()
-        event.accepted = true
-      }
-      return
-    }
-
-    if (event.key === Qt.Key_Escape) {
-      if (root.mode === "playing") {
-        root.togglePause()
-      } else {
-        root.closeRequested()
-      }
-      event.accepted = true
-      return
-    }
-
-    if (event.key === Qt.Key_P) {
-      if (root.mode === "playing" || root.mode === "paused") {
-        root.togglePause()
+        if (root.mode === "playing") {
+          root.togglePause()
+        } else {
+          root.closeRequested()
+        }
         event.accepted = true
         return
       }
-    }
 
-    if (root.mode === "menu" || root.mode === "gameover") {
-      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-        root.startRun()
-        event.accepted = true
-        return
+      if (event.key === Qt.Key_P) {
+        if (root.mode === "playing" || root.mode === "paused") {
+          root.togglePause()
+          event.accepted = true
+          return
+        }
+      }
+
+      if (root.mode === "menu" || root.mode === "gameover") {
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+          root.startRun()
+          event.accepted = true
+          return
+        }
+      }
+
+      if (root.mode === "paused") {
+        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+          root.resumeRun()
+          event.accepted = true
+          return
+        }
       }
     }
 
-    if (root.mode === "paused") {
-      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-        root.resumeRun()
-        event.accepted = true
-        return
+    Keys.onReleased: function(event) {
+      if (event.isAutoRepeat) return
+      if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
+        root.keyUp = false; event.accepted = true
+      } else if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
+        root.keyDown = false; event.accepted = true
+      } else if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
+        root.keyLeft = false; event.accepted = true
+      } else if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
+        root.keyRight = false; event.accepted = true
+      } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Shift) {
+        root.keyBoost = false; event.accepted = true
       }
-    }
-
-    if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
-      keyUp = true; useKeyboardSteer = true; event.accepted = true
-    } else if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
-      keyDown = true; useKeyboardSteer = true; event.accepted = true
-    } else if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
-      keyLeft = true; useKeyboardSteer = true; event.accepted = true
-    } else if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
-      keyRight = true; useKeyboardSteer = true; event.accepted = true
-    } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Shift) {
-      keyBoost = true; event.accepted = true
     }
   }
 
-  Keys.onReleased: function(event) {
-    if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
-      keyUp = false; event.accepted = true
-    } else if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
-      keyDown = false; event.accepted = true
-    } else if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
-      keyLeft = false; event.accepted = true
-    } else if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
-      keyRight = false; event.accepted = true
-    } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Shift) {
-      keyBoost = false; event.accepted = true
+  // GPU-composited themed arena backdrop (avoids software full-screen gradient every frame)
+  Rectangle {
+    anchors.fill: parent
+    gradient: Gradient {
+      GradientStop {
+        position: 0.0
+        color: root.isDark
+          ? Qt.tint(root.colBackground, root.rgba(root.colAccent, 0.06))
+          : Qt.lighter(root.colBackground, 1.03)
+      }
+      GradientStop {
+        position: 1.0
+        color: root.isDark
+          ? Qt.darker(root.colBackground, 1.25)
+          : Qt.darker(root.colBackground, 1.05)
+      }
     }
   }
 
@@ -413,12 +494,13 @@ FocusScope {
   Canvas {
     id: arenaCanvas
     anchors.fill: parent
-    renderStrategy: Canvas.Cooperative
+    renderTarget: Canvas.FramebufferObject
+    renderStrategy: Canvas.Immediate
 
     onPaint: {
       var ctx = getContext("2d")
       if (!ctx || !root._renderer || !root._latestState) return
-      root._renderer.render(ctx, width, height, root._latestState, 1 / 60, root.currentTheme())
+      root._renderer.render(ctx, width, height, root._latestState, root._lastDt, root.currentTheme())
     }
   }
 
@@ -431,7 +513,14 @@ FocusScope {
     acceptedButtons: Qt.LeftButton | Qt.RightButton
     cursorShape: Qt.CrossCursor
 
-    function updateAngle(mx, my) {
+    function updateAngle(mx, my, force) {
+      if (!force && root.useKeyboardSteer && root._lastMouseX >= 0) {
+        var mdx = mx - root._lastMouseX
+        var mdy = my - root._lastMouseY
+        if (mdx * mdx + mdy * mdy < 64) return
+      }
+      root._lastMouseX = mx
+      root._lastMouseY = my
       var dx = mx - width * 0.5
       var dy = my - height * 0.5
       if (dx * dx + dy * dy > 16) {
@@ -441,12 +530,12 @@ FocusScope {
     }
 
     onPositionChanged: function(mouse) {
-      updateAngle(mouse.x, mouse.y)
+      updateAngle(mouse.x, mouse.y, false)
     }
 
     onPressed: function(mouse) {
-      root.forceActiveFocus()
-      updateAngle(mouse.x, mouse.y)
+      root.focusArena()
+      updateAngle(mouse.x, mouse.y, true)
       root.mouseBoosting = true
     }
 
@@ -692,7 +781,7 @@ FocusScope {
           }
 
           Repeater {
-            model: root.leaderboardRows
+            model: leaderboardModel
 
             RowLayout {
               width: lbCol.width
@@ -700,8 +789,8 @@ FocusScope {
 
               Text {
                 textFormat: Text.PlainText
-                text: modelData.rank === 1 ? "♛" : ("#" + modelData.rank)
-                color: modelData.rank === 1 ? root.colWarning : (modelData.isPlayer ? root.colAccent : root.colSubtext)
+                text: model.rank === 1 ? "♛" : ("#" + model.rank)
+                color: model.rank === 1 ? root.colWarning : (model.isPlayer ? root.colAccent : root.colSubtext)
                 font.family: root.fontFamily
                 font.pixelSize: 11
                 font.bold: true
@@ -710,22 +799,22 @@ FocusScope {
 
               Text {
                 textFormat: Text.PlainText
-                text: String(modelData.name || "")
+                text: model.name
                 elide: Text.ElideRight
-                color: modelData.isPlayer ? root.colAccent : root.colForeground
+                color: model.isPlayer ? root.colAccent : root.colForeground
                 font.family: root.fontFamily
                 font.pixelSize: 12
-                font.bold: Boolean(modelData.isPlayer)
+                font.bold: model.isPlayer
                 Layout.fillWidth: true
               }
 
               Text {
                 textFormat: Text.PlainText
-                text: Commons.I18n.formatNumber(modelData.score || 0)
-                color: modelData.isPlayer ? root.colAccent : root.colSubtext
+                text: Commons.I18n.formatNumber(model.score)
+                color: model.isPlayer ? root.colAccent : root.colSubtext
                 font.family: root.fontFamily
                 font.pixelSize: 11
-                font.bold: Boolean(modelData.isPlayer)
+                font.bold: model.isPlayer
               }
             }
           }
@@ -741,7 +830,7 @@ FocusScope {
       spacing: Style.space(5)
 
       Repeater {
-        model: root.killFeedRows
+        model: killFeedModel
 
         Rectangle {
           width: kfText.implicitWidth + Style.space(16)
@@ -749,7 +838,7 @@ FocusScope {
           radius: 6
           color: root.rgba(root.colSurface, 0.78)
           border.width: 1
-          border.color: (modelData.killerIsPlayer || modelData.victimIsPlayer)
+          border.color: (model.killerIsPlayer || model.victimIsPlayer)
             ? root.rgba(root.colAccent, 0.5)
             : root.rgba(root.colForeground, 0.14)
 
@@ -757,10 +846,10 @@ FocusScope {
             id: kfText
             anchors.centerIn: parent
             textFormat: Text.PlainText
-            text: modelData.reason === "boundary"
-              ? strings.t("hud.boundaryDeath").arg(String(modelData.victimName || ""))
-              : strings.t("hud.killedBy").arg(String(modelData.killerName || "")).arg(String(modelData.victimName || ""))
-            color: modelData.killerIsPlayer ? root.colAccent : (modelData.victimIsPlayer ? root.colUrgent : root.colForeground)
+            text: model.reason === "boundary"
+              ? strings.t("hud.boundaryDeath").arg(model.victimName)
+              : strings.t("hud.killedBy").arg(model.killerName).arg(model.victimName)
+            color: model.killerIsPlayer ? root.colAccent : (model.victimIsPlayer ? root.colUrgent : root.colForeground)
             font.family: root.fontFamily
             font.pixelSize: 11
           }
@@ -776,7 +865,8 @@ FocusScope {
       anchors.margins: Style.space(14)
       width: Style.space(132)
       height: Style.space(132)
-      renderStrategy: Canvas.Cooperative
+      renderTarget: Canvas.FramebufferObject
+      renderStrategy: Canvas.Immediate
 
       onPaint: {
         var ctx = getContext("2d")
@@ -920,6 +1010,10 @@ FocusScope {
               font.family: root.fontFamily
               font.pixelSize: 13
               clip: true
+
+              Keys.onReturnPressed: root.startRun()
+              Keys.onEnterPressed: root.startRun()
+              Keys.onEscapePressed: root.focusArena()
             }
           }
         }

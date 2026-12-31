@@ -1,5 +1,5 @@
 /**
- * Theme-aware 60fps QtQuick Canvas 2D renderer + circular radar minimap
+ * Theme-aware high-FPS QtQuick Canvas 2D renderer + circular radar minimap
  * for Slither Arena (Omarchy Shell Plugin). Zero DOM or external dependencies.
  */
 
@@ -47,6 +47,8 @@ export class GameRenderer {
     this._elapsed = 0;
     this._attractOrbitAngle = 0;
     this._colorCache = new Map();
+    this._themeCacheKey = '';
+    this._themeCache = null;
     this._stars = this._createStarfield();
 
     // Reusable loot clustering grid buffers for minimap (20x20 cells)
@@ -65,7 +67,7 @@ export class GameRenderer {
     this.width = width;
     this.height = height;
 
-    const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.1) : 1 / 60;
+    const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.05) : 1 / 60;
     if (state.mode !== 'paused') {
       this._elapsed += safeDt;
     }
@@ -79,15 +81,18 @@ export class GameRenderer {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-    // 1. Theme-aware arena backdrop + subtle parallax dust/stars
-    this._drawBackground(ctx, time, pal);
+    // Clear canvas (QML GPU Rectangle behind the Canvas provides the themed gradient backdrop)
+    ctx.clearRect(0, 0, width, height);
+
+    // 1. Subtle parallax dust/stars
+    this._drawStars(ctx, time, pal);
 
     // 2. World-space camera transform
     const zoom = this.camera.zoom;
     const camX = this.camera.x;
     const camY = this.camera.y;
 
-    const pad = 180 / zoom;
+    const pad = 160 / zoom;
     const halfW = (this.width * 0.5) / zoom + pad;
     const halfH = (this.height * 0.5) / zoom + pad;
     const bounds = {
@@ -104,8 +109,18 @@ export class GameRenderer {
 
     // 3. Hex grid inside arena + out-of-bounds void + danger boundary ring
     const danger = this._computeBoundaryDanger(state, arenaRadius);
-    this._drawArenaFloorAndGrid(ctx, arenaRadius, bounds, zoom, danger, time, pal);
-    this._drawArenaVoidAndBoundary(ctx, arenaRadius, bounds, zoom, danger, time, pal);
+    const maxBoundsR = Math.max(
+      Math.hypot(bounds.minX, bounds.minY),
+      Math.hypot(bounds.maxX, bounds.minY),
+      Math.hypot(bounds.minX, bounds.maxY),
+      Math.hypot(bounds.maxX, bounds.maxY)
+    );
+    const boundaryVisible = maxBoundsR > arenaRadius - 8;
+
+    this._drawArenaFloorAndGrid(ctx, arenaRadius, bounds, zoom, danger, time, pal, boundaryVisible);
+    if (boundaryVisible) {
+      this._drawArenaVoidAndBoundary(ctx, arenaRadius, bounds, zoom, danger, time, pal);
+    }
 
     // 4. Shimmering food orbs & death loot
     this._drawFoods(ctx, state.foods, bounds, time, pal);
@@ -148,11 +163,9 @@ export class GameRenderer {
     ctx.arc(cx, cy, radarR, 0, TWO_PI);
     ctx.clip();
 
-    // Radar disc fill following desktop theme
     ctx.fillStyle = this._rgba(pal.bgRgb, 0.92);
     ctx.fillRect(0, 0, size, size);
 
-    // Concentric range rings & crosshair
     ctx.strokeStyle = this._rgba(pal.accentRgb, pal.isDark ? 0.18 : 0.24);
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -309,6 +322,11 @@ export class GameRenderer {
     const muted = (theme && theme.muted) || '#707880';
     const fontFamily = (theme && theme.fontFamily) || 'sans-serif';
 
+    const cacheKey = bg + '|' + fg + '|' + accent + '|' + urgent + '|' + warning + '|' + muted + '|' + fontFamily;
+    if (this._themeCache && this._themeCacheKey === cacheKey) {
+      return this._themeCache;
+    }
+
     const bgRgb = this._parseHex(bg);
     const fgRgb = this._parseHex(fg);
     const accentRgb = this._parseHex(accent);
@@ -316,11 +334,20 @@ export class GameRenderer {
     const warningRgb = this._parseHex(warning);
     const mutedRgb = this._parseHex(muted);
 
-    // Perceptual luminance decides dark vs light theme adaptations
     const lum = (0.299 * bgRgb.r + 0.587 * bgRgb.g + 0.114 * bgRgb.b) / 255;
     const isDark = lum < 0.5;
 
-    return {
+    const mid = this._mixRgb(accentRgb, fgRgb, 0.35);
+    const themeMatchSkin = {
+      id: 'theme-match',
+      name: 'Theme Match',
+      colors: [accent, this._rgbStr(mid)],
+      glow: accent,
+      eyeColor: isDark ? '#ffffff' : '#fefefe',
+      pattern: 'gradient',
+    };
+
+    const pal = {
       bg,
       fg,
       accent,
@@ -335,21 +362,27 @@ export class GameRenderer {
       warningRgb,
       mutedRgb,
       isDark,
+      themeMatchSkin,
+      gridStroke: this._rgba(accentRgb, isDark ? 0.1 : 0.14),
+      beaconStroke: this._rgba(accentRgb, isDark ? 0.12 : 0.18),
+      rimStyle: isDark ? 'rgba(4, 8, 18, 0.48)' : 'rgba(15, 23, 42, 0.25)',
+      plateBgPlayer: this._rgba(bgRgb, 0.84),
+      plateBgBot: this._rgba(bgRgb, 0.72),
+      plateBorderKing: this._rgba(warningRgb, 0.75),
+      plateBorderPlayer: this._rgba(accentRgb, 0.7),
+      fontPlayer: 'bold 13px "' + fontFamily + '", sans-serif',
+      fontBot: '12px "' + fontFamily + '", sans-serif',
     };
+
+    this._themeCacheKey = cacheKey;
+    this._themeCache = pal;
+    return pal;
   }
 
   _resolveSkin(skin, pal) {
     const s = skin || DEFAULT_SKIN;
     if (s.id === 'theme-match' || s.isThemeMatch) {
-      const mid = this._mixRgb(pal.accentRgb, pal.fgRgb, 0.35);
-      return {
-        id: 'theme-match',
-        name: s.name || 'Theme Match',
-        colors: [pal.accent, this._rgbStr(mid)],
-        glow: pal.accent,
-        eyeColor: pal.isDark ? '#ffffff' : '#fefefe',
-        pattern: 'gradient',
-      };
+      return pal.themeMatchSkin;
     }
     return s;
   }
@@ -362,16 +395,16 @@ export class GameRenderer {
       return seed / 0xffffffff;
     };
 
-    for (let i = 0; i < 64; i += 1) {
-      const layer = i < 40 ? 0 : 1;
+    for (let i = 0; i < 44; i += 1) {
+      const layer = i < 28 ? 0 : 1;
       stars.push({
         x: nextRand() * 2400,
         y: nextRand() * 1600,
-        size: layer === 0 ? 0.9 + nextRand() * 1.0 : 1.3 + nextRand() * 1.3,
+        size: layer === 0 ? 1.0 + nextRand() * 0.9 : 1.4 + nextRand() * 1.1,
         parallax: layer === 0 ? 0.08 : 0.18,
-        alpha: layer === 0 ? 0.14 + nextRand() * 0.2 : 0.22 + nextRand() * 0.24,
+        alpha: layer === 0 ? 0.15 + nextRand() * 0.18 : 0.24 + nextRand() * 0.22,
         phase: nextRand() * TWO_PI,
-        speed: 0.8 + nextRand() * 1.8,
+        speed: 0.8 + nextRand() * 1.6,
         accentTint: (i % 3) === 0,
       });
     }
@@ -385,7 +418,7 @@ export class GameRenderer {
     let targetX = this.camera.x;
     let targetY = this.camera.y;
     let targetZoom = 0.94 * viewportFactor;
-    let followRate = 12;
+    let followRate = 14;
 
     const player = state.player;
     const isPlayingOrPaused = state.mode === 'playing' || state.mode === 'paused';
@@ -396,7 +429,7 @@ export class GameRenderer {
       const massAboveBase = Math.max(0, (player.mass || 30) - 30);
       const massZoom = 1.02 / (1 + Math.pow(massAboveBase, 0.43) * 0.046);
       targetZoom = clamp(massZoom, 0.44, 1.02) * viewportFactor;
-      followRate = 15;
+      followRate = 18;
     } else if (state.mode === 'gameover' && player) {
       targetX = player.x;
       targetY = player.y;
@@ -461,36 +494,14 @@ export class GameRenderer {
     this.camera.zoom = lerp(this.camera.zoom, targetZoom, zoomAlpha);
   }
 
-  _drawBackground(ctx, time, pal) {
+  _drawStars(ctx, time, pal) {
     const w = this.width;
     const h = this.height;
-
-    const inner = pal.isDark
-      ? this._mixRgb(pal.bgRgb, pal.accentRgb, 0.07)
-      : this._mixRgb(pal.bgRgb, { r: 255, g: 255, b: 255 }, 0.14);
-    const outer = pal.isDark
-      ? this._mixRgb(pal.bgRgb, { r: 0, g: 0, b: 0 }, 0.35)
-      : this._mixRgb(pal.bgRgb, pal.mutedRgb, 0.12);
-
-    const grad = ctx.createRadialGradient(
-      w * 0.5,
-      h * 0.46,
-      Math.min(w, h) * 0.08,
-      w * 0.5,
-      h * 0.5,
-      Math.hypot(w, h) * 0.62
-    );
-    grad.addColorStop(0, this._rgbStr(inner));
-    grad.addColorStop(1, this._rgbStr(outer));
-
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle parallax stars/motes
     const camX = this.camera.x;
     const camY = this.camera.y;
     const spanW = w + 120;
     const spanH = h + 120;
+    const alphaScale = pal.isDark ? 1.0 : 0.6;
 
     for (let i = 0; i < this._stars.length; i += 1) {
       const s = this._stars[i];
@@ -504,11 +515,9 @@ export class GameRenderer {
       if (sx < -4 || sx > w + 4 || sy < -4 || sy > h + 4) continue;
 
       const twinkle = 0.65 + 0.35 * Math.sin(time * s.speed + s.phase);
-      ctx.globalAlpha = s.alpha * twinkle * (pal.isDark ? 1.0 : 0.65);
+      ctx.globalAlpha = s.alpha * twinkle * alphaScale;
       ctx.fillStyle = s.accentTint ? pal.accent : pal.fg;
-      ctx.beginPath();
-      ctx.arc(sx, sy, s.size, 0, TWO_PI);
-      ctx.fill();
+      ctx.fillRect(sx - s.size * 0.5, sy - s.size * 0.5, s.size, s.size);
     }
     ctx.globalAlpha = 1;
   }
@@ -521,11 +530,13 @@ export class GameRenderer {
     return clamp(1 - distToWall / 520, 0, 1);
   }
 
-  _drawArenaFloorAndGrid(ctx, arenaRadius, bounds, zoom, danger, time, pal) {
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(0, 0, arenaRadius, 0, TWO_PI);
-    ctx.clip();
+  _drawArenaFloorAndGrid(ctx, arenaRadius, bounds, zoom, danger, time, pal, boundaryVisible) {
+    if (boundaryVisible) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, arenaRadius, 0, TWO_PI);
+      ctx.clip();
+    }
 
     // Subtle interior hex lattice
     const R = 96;
@@ -552,7 +563,7 @@ export class GameRenderer {
       }
     }
     ctx.lineWidth = 1.1 / Math.max(0.65, zoom);
-    ctx.strokeStyle = this._rgba(pal.accentRgb, pal.isDark ? 0.1 : 0.14);
+    ctx.strokeStyle = pal.gridStroke;
     ctx.stroke();
 
     // Center radar beacon
@@ -562,7 +573,7 @@ export class GameRenderer {
       bounds.minY < 320 &&
       bounds.maxY > -320
     ) {
-      ctx.strokeStyle = this._rgba(pal.accentRgb, pal.isDark ? 0.12 : 0.18);
+      ctx.strokeStyle = pal.beaconStroke;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(0, 0, 180, 0, TWO_PI);
@@ -573,64 +584,27 @@ export class GameRenderer {
       ctx.stroke();
     }
 
-    // Inner danger rim glow when approaching wall
-    if (danger > 0.05) {
-      const pulse = 0.65 + 0.35 * Math.sin(time * (5 + danger * 9));
-      const rimGrad = ctx.createRadialGradient(
-        0,
-        0,
-        Math.max(0, arenaRadius - 240),
-        0,
-        0,
-        arenaRadius
-      );
-      rimGrad.addColorStop(0, this._rgba(pal.urgentRgb, 0));
-      rimGrad.addColorStop(1, this._rgba(pal.urgentRgb, (0.08 + danger * 0.22) * pulse));
-      ctx.fillStyle = rimGrad;
-      ctx.fillRect(bounds.minX, bounds.minY, bounds.maxX - bounds.minX, bounds.maxY - bounds.minY);
+    if (boundaryVisible) {
+      ctx.restore();
     }
-
-    ctx.restore();
   }
 
   _drawArenaVoidAndBoundary(ctx, arenaRadius, bounds, zoom, danger, time, pal) {
-    const maxBoundsR = Math.max(
-      Math.hypot(bounds.minX, bounds.minY),
-      Math.hypot(bounds.maxX, bounds.minY),
-      Math.hypot(bounds.minX, bounds.maxY),
-      Math.hypot(bounds.maxX, bounds.maxY)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(
+      bounds.minX - 40,
+      bounds.minY - 40,
+      bounds.maxX - bounds.minX + 80,
+      bounds.maxY - bounds.minY + 80
     );
-
-    if (maxBoundsR > arenaRadius - 4) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(
-        bounds.minX - 40,
-        bounds.minY - 40,
-        bounds.maxX - bounds.minX + 80,
-        bounds.maxY - bounds.minY + 80
-      );
-      ctx.arc(0, 0, arenaRadius, 0, TWO_PI, true);
-      const voidRgb = pal.isDark
-        ? this._mixRgb(pal.bgRgb, { r: 0, g: 0, b: 0 }, 0.65)
-        : this._mixRgb(pal.bgRgb, pal.mutedRgb, 0.45);
-      ctx.fillStyle = this._rgba(voidRgb, 0.86);
-      ctx.fill('evenodd');
-      ctx.restore();
-    }
-
-    const closestX = clamp(0, bounds.minX, bounds.maxX);
-    const closestY = clamp(0, bounds.minY, bounds.maxY);
-    const minDistToOrigin = Math.hypot(closestX, closestY);
-    const furthestDist = Math.max(
-      Math.hypot(bounds.minX, bounds.minY),
-      Math.hypot(bounds.maxX, bounds.minY),
-      Math.hypot(bounds.minX, bounds.maxY),
-      Math.hypot(bounds.maxX, bounds.maxY)
-    );
-    if (furthestDist < arenaRadius - 40 || minDistToOrigin > arenaRadius + 40) {
-      return;
-    }
+    ctx.arc(0, 0, arenaRadius, 0, TWO_PI, true);
+    const voidRgb = pal.isDark
+      ? this._mixRgb(pal.bgRgb, { r: 0, g: 0, b: 0 }, 0.65)
+      : this._mixRgb(pal.bgRgb, pal.mutedRgb, 0.45);
+    ctx.fillStyle = this._rgba(voidRgb, 0.86);
+    ctx.fill('evenodd');
+    ctx.restore();
 
     const pulse = 0.5 + 0.5 * Math.sin(time * (4.5 + danger * 11));
     const dangerMix = clamp(danger * (0.7 + 0.3 * pulse), 0, 1);
@@ -672,7 +646,7 @@ export class GameRenderer {
       const x = f.x;
       const y = f.y;
       const baseR = f.radius || (f.isLoot ? 8.5 : 5);
-      const margin = baseR * 3.2;
+      const margin = baseR * 3.0;
 
       if (x + margin < minX || x - margin > maxX || y + margin < minY || y - margin > maxY) {
         continue;
@@ -687,10 +661,10 @@ export class GameRenderer {
               : (f._phase = f.id != null ? hashId(f.id) : x * 0.031 + y * 0.047));
 
       const pulseFreq = isLoot ? 4.6 : 3.0;
-      const pulseAmp = isLoot ? 0.16 : 0.1;
+      const pulseAmp = isLoot ? 0.15 : 0.1;
       const pulse = 1 + Math.sin(time * pulseFreq + phase) * pulseAmp;
 
-      const wobble = isLoot ? 1.5 : 0.9;
+      const wobble = isLoot ? 1.4 : 0.8;
       const ox = x + Math.cos(time * 2.1 + phase) * wobble;
       const oy = y + Math.sin(time * 2.4 + phase * 1.3) * wobble;
       const color = f.color || (isLoot ? pal.warning : pal.accent);
@@ -699,7 +673,7 @@ export class GameRenderer {
       ctx.globalAlpha = isLoot ? haloAlphaLoot : haloAlphaNorm;
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(ox, oy, baseR * 2.0 * pulse, 0, TWO_PI);
+      ctx.arc(ox, oy, baseR * 1.95 * pulse, 0, TWO_PI);
       ctx.fill();
 
       // Solid glowing core
@@ -708,26 +682,13 @@ export class GameRenderer {
       ctx.arc(ox, oy, baseR * pulse, 0, TWO_PI);
       ctx.fill();
 
-      // Specular center dot
-      ctx.fillStyle = '#ffffff';
-      ctx.globalAlpha = pal.isDark ? 0.9 : 0.78;
-      ctx.beginPath();
-      ctx.arc(ox, oy, baseR * 0.42 * pulse, 0, TWO_PI);
-      ctx.fill();
-
-      // Sparkle glint on high-value death-loot orbs
-      if (isLoot && (f.value || 0) >= 3) {
-        const shimmer = 0.45 + 0.55 * Math.sin(time * 6.5 + phase * 2);
-        ctx.globalAlpha = shimmer * 0.85;
-        ctx.strokeStyle = pal.isDark ? '#ffffff' : pal.fg;
-        ctx.lineWidth = 1.25;
-        const arm = baseR * 1.15 * pulse;
+      // Specular center dot (loot or larger pellets)
+      if (isLoot || baseR >= 5) {
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = pal.isDark ? 0.88 : 0.76;
         ctx.beginPath();
-        ctx.moveTo(ox - arm, oy);
-        ctx.lineTo(ox + arm, oy);
-        ctx.moveTo(ox, oy - arm);
-        ctx.lineTo(ox, oy + arm);
-        ctx.stroke();
+        ctx.arc(ox, oy, baseR * 0.42 * pulse, 0, TWO_PI);
+        ctx.fill();
       }
     }
     ctx.globalAlpha = 1;
@@ -759,15 +720,10 @@ export class GameRenderer {
       const color = p.color || pal.accent;
       const drawR = Math.max(0.8, r * (0.45 + 0.55 * lifeRatio));
 
-      ctx.globalAlpha = lifeRatio * 0.35;
+      ctx.globalAlpha = lifeRatio * 0.85;
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, drawR * 2.0, 0, TWO_PI);
-      ctx.fill();
-
-      ctx.globalAlpha = lifeRatio * 0.92;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, drawR, 0, TWO_PI);
+      ctx.arc(p.x, p.y, drawR * 1.35, 0, TWO_PI);
       ctx.fill();
     }
 
@@ -836,16 +792,12 @@ export class GameRenderer {
       ctx.globalAlpha = 0.52 + 0.34 * Math.abs(Math.sin(time * 13));
     }
 
-    // 1. Continuous spline underglow + boost aura
-    ctx.save();
-    if (pal.isDark) {
-      ctx.globalCompositeOperation = 'lighter';
-    }
+    // Build spine path once for underglow + crisp dark contour rim
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.moveTo(segments[0].x, segments[0].y);
-    const glowStride = len > 120 ? 2 : 1;
+    const glowStride = len > 100 ? 2 : 1;
     for (let i = glowStride; i < len; i += glowStride) {
       ctx.lineTo(segments[i].x, segments[i].y);
     }
@@ -853,14 +805,19 @@ export class GameRenderer {
       ctx.lineTo(segments[len - 1].x, segments[len - 1].y);
     }
 
+    // 1. Continuous spline underglow + boost aura
+    ctx.save();
+    if (pal.isDark) {
+      ctx.globalCompositeOperation = 'lighter';
+    }
     if (boosting) {
       const boostPulse = 0.24 + 0.1 * Math.sin(time * 22);
       ctx.strokeStyle = glowColor;
       ctx.globalAlpha = (hasSpawnShield ? 0.65 : 1) * boostPulse;
-      ctx.lineWidth = baseRadius * 2.9;
+      ctx.lineWidth = baseRadius * 2.85;
       ctx.stroke();
 
-      ctx.globalAlpha = (hasSpawnShield ? 0.65 : 1) * (pal.isDark ? 0.26 : 0.18);
+      ctx.globalAlpha = (hasSpawnShield ? 0.65 : 1) * (pal.isDark ? 0.25 : 0.18);
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = baseRadius * 2.1;
       ctx.stroke();
@@ -872,69 +829,68 @@ export class GameRenderer {
     }
     ctx.restore();
 
+    // 1b. Single smooth dark contour stroke under the body (replaces N per-segment rim arcs!)
+    ctx.strokeStyle = pal.rimStyle;
+    ctx.lineWidth = baseRadius * 2.0 + 2.4;
+    ctx.stroke();
+
     // 2. Boost speed-stream slipstream lines
     if (boosting && len >= 4) {
       this._drawBoostSpeedTrail(ctx, snake, glowColor, baseRadius, time, pal);
     }
 
-    // 3. Body segments tail-to-head
-    const taperCount = Math.min(14, Math.max(4, Math.floor(len * 0.26)));
+    // 3. Body segments tail-to-head (smart striding on thick long snakes keeps 75+ FPS silky)
+    const taperCount = Math.min(12, Math.max(4, Math.floor(len * 0.24)));
     const { minX, maxX, minY, maxY } = bounds;
     const cullPad = baseRadius * 2.2;
-    const rimStyle = pal.isDark ? 'rgba(4, 8, 18, 0.44)' : 'rgba(15, 23, 42, 0.24)';
+    const bodyStep = (baseRadius >= 15 && len > 50) ? 2 : 1;
 
-    for (let i = len - 1; i >= 0; i -= 1) {
+    for (let i = len - 1; i >= 0; ) {
       const seg = segments[i];
       if (
-        seg.x + cullPad < minX ||
-        seg.x - cullPad > maxX ||
-        seg.y + cullPad < minY ||
-        seg.y - cullPad > maxY
+        seg.x + cullPad >= minX &&
+        seg.x - cullPad <= maxX &&
+        seg.y + cullPad >= minY &&
+        seg.y - cullPad <= maxY
       ) {
-        continue;
-      }
+        const distFromTail = len - 1 - i;
+        let taper = 1;
+        if (distFromTail < taperCount) {
+          const u = (distFromTail + 1) / (taperCount + 1);
+          taper = 0.34 + 0.66 * Math.sin(u * Math.PI * 0.5);
+        }
 
-      const distFromTail = len - 1 - i;
-      let taper = 1;
-      if (distFromTail < taperCount) {
-        const u = (distFromTail + 1) / (taperCount + 1);
-        taper = 0.32 + 0.68 * Math.sin(u * Math.PI * 0.5);
-      }
+        let segR = baseRadius * taper;
+        if (i === 0) {
+          segR *= 1.06;
+        } else if (boosting) {
+          segR *= 1 + 0.03 * Math.sin(i * 0.55 - time * 20);
+        }
 
-      let segR = baseRadius * taper;
-      if (i === 0) {
-        segR *= 1.05;
-      } else if (boosting) {
-        segR *= 1 + 0.035 * Math.sin(i * 0.55 - time * 20);
-      }
+        const fill = this._getSegmentColor(colors, pattern, i, len, time, boosting);
 
-      const fill = this._getSegmentColor(colors, pattern, i, len, time, boosting);
-
-      // Contour rim
-      ctx.fillStyle = rimStyle;
-      ctx.beginPath();
-      ctx.arc(seg.x, seg.y, segR + 1.1, 0, TWO_PI);
-      ctx.fill();
-
-      // Main segment disc
-      ctx.fillStyle = fill;
-      ctx.beginPath();
-      ctx.arc(seg.x, seg.y, segR, 0, TWO_PI);
-      ctx.fill();
-
-      // Glossy dorsal highlight
-      if (i === 0 || (i & 1) === 0) {
-        ctx.fillStyle = boosting ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.15)';
+        ctx.fillStyle = fill;
         ctx.beginPath();
-        ctx.arc(seg.x - segR * 0.16, seg.y - segR * 0.18, segR * 0.5, 0, TWO_PI);
+        ctx.arc(seg.x, seg.y, segR, 0, TWO_PI);
         ctx.fill();
+
+        if (i === 0 || (i % 3) === 0) {
+          ctx.fillStyle = boosting ? 'rgba(255, 255, 255, 0.25)' : 'rgba(255, 255, 255, 0.14)';
+          ctx.beginPath();
+          ctx.arc(seg.x - segR * 0.16, seg.y - segR * 0.18, segR * 0.48, 0, TWO_PI);
+          ctx.fill();
+        }
       }
+
+      if (i === 0) break;
+      const step = (i <= 4 || i >= len - taperCount) ? 1 : bodyStep;
+      i = Math.max(0, i - step);
     }
 
     // 4. Expressive eyes tracking snake.targetAngle
-    this._drawSnakeEyes(ctx, snake, skin, baseRadius * 1.05);
+    this._drawSnakeEyes(ctx, snake, skin, baseRadius * 1.06);
 
-    // 5. Spawn-protection energy shield arcs (segmented arcs, 100% Qt Canvas safe)
+    // 5. Spawn-protection energy shield arcs
     if (hasSpawnShield) {
       const head = segments[0];
       ctx.save();
@@ -1073,17 +1029,17 @@ export class GameRenderer {
         this._drawCrownIcon(ctx, head.x, plateY - 18 + crownBob, 11);
       }
 
-      ctx.font = (s.isPlayer ? 'bold 13px ' : '12px ') + '"' + pal.fontFamily + '", sans-serif';
+      ctx.font = s.isPlayer ? pal.fontPlayer : pal.fontBot;
       const textW = ctx.measureText(label).width;
       const pillW = textW + 14;
       const pillH = 20;
 
-      ctx.fillStyle = this._rgba(pal.bgRgb, s.isPlayer ? 0.84 : 0.72);
+      ctx.fillStyle = s.isPlayer ? pal.plateBgPlayer : pal.plateBgBot;
       this._roundRect(ctx, head.x - pillW * 0.5, plateY - pillH * 0.5, pillW, pillH, 10);
       ctx.fill();
 
       if (s.isPlayer || isKing) {
-        ctx.strokeStyle = isKing ? this._rgba(pal.warningRgb, 0.75) : this._rgba(pal.accentRgb, 0.7);
+        ctx.strokeStyle = isKing ? pal.plateBorderKing : pal.plateBorderPlayer;
         ctx.lineWidth = 1.1;
         ctx.stroke();
       }
@@ -1186,7 +1142,6 @@ export class GameRenderer {
     let rgb = this._colorCache.get(key);
     if (rgb) return rgb;
 
-    // Handle rgb(r,g,b) strings as well as #RRGGBB / #AARRGGBB
     if (key.startsWith('rgb')) {
       const m = key.match(/\d+/g);
       if (m && m.length >= 3) {
@@ -1210,7 +1165,6 @@ export class GameRenderer {
       g = parseInt(clean.slice(2, 4), 16);
       b = parseInt(clean.slice(4, 6), 16);
     } else if (clean.length === 8) {
-      // Qt color.toString() emits #AARRGGBB when alpha != 1
       r = parseInt(clean.slice(2, 4), 16);
       g = parseInt(clean.slice(4, 6), 16);
       b = parseInt(clean.slice(6, 8), 16);
