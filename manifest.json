@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.guts444.slither",
+  "name": "Slither Arena",
+  "version": "1.0.0",
+  "author": "Guts444",
+  "license": "MIT",
+  "description": "A fast neo-arcade Slither.io arena right inside your Omarchy desktop. Steer with mouse or keyboard, boost to cut off smart AI bots across three difficulties, track the king on the live radar minimap, and follow your live Omarchy theme.",
+  "kinds": [
+    "panel",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Panel.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Slither Arena",
+    "description": "Toggle the Slither Arena overlay game",
+    "category": "Fun",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "aliases": [
+      "slither",
+      "snake",
+      "arena",
+      "game",
+      "arcade"
+    ]
+  }
+}

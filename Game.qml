@@ -1,0 +1,1471 @@
+import QtQuick
+import QtQuick.Layouts
+import qs.Commons
+import qs.Commons as Commons
+import "engine/config.mjs" as Config
+import "engine/gameEngine.mjs" as Engine
+import "engine/renderer.mjs" as Renderer
+
+FocusScope {
+  id: root
+
+  property bool autoRun: false
+
+  property string fontFamily: "sans-serif"
+  property color colBackground: "#101315"
+  property color colSurface: "#14181c"
+  property color colForeground: "#e2e8f0"
+  property color colAccent: "#00f5d4"
+  property color colUrgent: "#ff2a54"
+  property color colWarning: "#ffd166"
+  property color colMuted: "#707880"
+
+  property string playerName: "Player"
+  property string selectedDifficultyId: "medium"
+  property string selectedSkinId: "theme-match"
+  property var bestScores: ({ easy: 0, medium: 0, hard: 0 })
+
+  signal preferencesChanged(string name, string diffId, string skinId)
+  signal bestScoreRecorded(string diffId, int score)
+  signal closeRequested()
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  // ------------------------------------------------------------- theme helpers
+
+  readonly property real bgLuminance: 0.299 * colBackground.r + 0.587 * colBackground.g + 0.114 * colBackground.b
+  readonly property bool isDark: bgLuminance < 0.5
+
+  readonly property color colSubtext: root.rgba(root.colForeground, 0.68)
+
+  function rgba(c, alpha) {
+    return Qt.rgba(c.r, c.g, c.b, alpha)
+  }
+
+  function contrastOn(c) {
+    var lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b
+    return lum > 0.55 ? "#0b1018" : "#ffffff"
+  }
+
+  function currentTheme() {
+    return {
+      bg: String(root.colBackground),
+      fg: String(root.colForeground),
+      accent: String(root.colAccent),
+      urgent: String(root.colUrgent),
+      warning: String(root.colWarning),
+      muted: String(root.colMuted),
+      fontFamily: root.fontFamily
+    }
+  }
+
+  function skinPreviewColor(skin, idx) {
+    if (skin.id === "theme-match" || skin.isThemeMatch) {
+      return idx === 0 ? root.colAccent : root.colForeground
+    }
+    var colors = skin.colors || ["#00f5d4"]
+    return colors[Math.min(idx, colors.length - 1)]
+  }
+
+  function formatDuration(seconds) {
+    var total = Math.max(0, Math.floor(seconds || 0))
+    var mins = Math.floor(total / 60)
+    var secs = total % 60
+    return String(mins) + ":" + (secs < 10 ? "0" : "") + String(secs)
+  }
+
+  function currentBest() {
+    return (root.bestScores && root.bestScores[root.selectedDifficultyId]) || 0
+  }
+
+  // ----------------------------------------------------------- engine state
+
+  property var _engine: null
+  property var _renderer: null
+  property var _latestState: null
+
+  property string mode: "menu" // "menu" | "playing" | "paused" | "gameover"
+  property int hudScore: 0
+  property int hudRank: 1
+  property int hudTotalSnakes: 0
+  property int hudKills: 0
+  property bool hudBoosting: false
+  property bool hudCanBoost: true
+  property real hudBoostRatio: 1.0
+  property var leaderboardRows: []
+  property var killFeedRows: []
+  property var summaryData: null
+  property bool isNewBest: false
+
+  // Input state
+  property real pointerAngle: 0
+  property bool mouseBoosting: false
+  property bool keyBoost: false
+  property bool keyUp: false
+  property bool keyDown: false
+  property bool keyLeft: false
+  property bool keyRight: false
+  property bool useKeyboardSteer: false
+  property int _minimapCounter: 0
+  property int _hudCounter: 0
+
+  readonly property var difficultiesList: [
+    { id: "easy", labelKey: "difficulty.easy", descKey: "difficulty.easyDesc" },
+    { id: "medium", labelKey: "difficulty.medium", descKey: "difficulty.mediumDesc" },
+    { id: "hard", labelKey: "difficulty.hard", descKey: "difficulty.hardDesc" }
+  ]
+
+  readonly property var skinsList: Config.SKINS
+
+  Component.onCompleted: {
+    _engine = new Engine.GameEngine()
+    _renderer = new Renderer.GameRenderer()
+    _engine.startAttractMode({ difficultyId: root.selectedDifficultyId })
+    _latestState = _engine.getState()
+    syncHudFromState(_latestState)
+  }
+
+  onAutoRunChanged: {
+    if (!autoRun) {
+      resetInputs()
+      pauseIfPlaying()
+    } else if (_engine) {
+      _latestState = _engine.getState()
+      arenaCanvas.requestPaint()
+      minimapCanvas.requestPaint()
+    }
+  }
+
+  function focusArena() {
+    root.forceActiveFocus()
+  }
+
+  function pauseIfPlaying() {
+    if (_engine && _engine.mode === "playing") {
+      _engine.setPaused(true)
+      _latestState = _engine.getState()
+      syncHudFromState(_latestState)
+    }
+  }
+
+  function resetInputs() {
+    mouseBoosting = false
+    keyBoost = false
+    keyUp = false
+    keyDown = false
+    keyLeft = false
+    keyRight = false
+  }
+
+  function startRun() {
+    if (!_engine) return
+    var cleanName = String(nameField.text || root.playerName || "Player")
+      .replace(/[\u0000-\u001f\u007f<>]/g, "")
+      .trim()
+      .slice(0, 18) || "Player"
+    root.playerName = cleanName
+    root.isNewBest = false
+    root.preferencesChanged(cleanName, root.selectedDifficultyId, root.selectedSkinId)
+    resetInputs()
+    _renderer.resetCamera()
+    _engine.startNewGame({
+      playerName: cleanName,
+      difficultyId: root.selectedDifficultyId,
+      skinId: root.selectedSkinId
+    })
+    _latestState = _engine.getState()
+    syncHudFromState(_latestState)
+    root.forceActiveFocus()
+  }
+
+  function togglePause() {
+    if (!_engine) return
+    if (_engine.mode === "playing" || _engine.mode === "paused") {
+      _engine.togglePause()
+      resetInputs()
+      _latestState = _engine.getState()
+      syncHudFromState(_latestState)
+      root.forceActiveFocus()
+    }
+  }
+
+  function resumeRun() {
+    if (!_engine) return
+    if (_engine.mode === "paused") {
+      _engine.setPaused(false)
+      _latestState = _engine.getState()
+      syncHudFromState(_latestState)
+      root.forceActiveFocus()
+    }
+  }
+
+  function goToLobby() {
+    if (!_engine) return
+    if (_engine.player && _engine.player.alive) {
+      var peak = Math.max(_engine.player.score || 0, _engine._peakPlayerScore || 0)
+      if (peak > root.currentBest()) {
+        root.bestScoreRecorded(root.selectedDifficultyId, peak)
+      }
+    }
+    resetInputs()
+    _engine.startAttractMode({ difficultyId: root.selectedDifficultyId })
+    _latestState = _engine.getState()
+    syncHudFromState(_latestState)
+    root.forceActiveFocus()
+  }
+
+  function selectDifficulty(diffId) {
+    if (root.selectedDifficultyId === diffId) return
+    root.selectedDifficultyId = diffId
+    root.preferencesChanged(root.playerName, diffId, root.selectedSkinId)
+    if (_engine && _engine.mode === "menu") {
+      _engine.startAttractMode({ difficultyId: diffId })
+      _latestState = _engine.getState()
+      syncHudFromState(_latestState)
+    }
+  }
+
+  function selectSkin(skinId) {
+    if (root.selectedSkinId === skinId) return
+    root.selectedSkinId = skinId
+    root.preferencesChanged(root.playerName, root.selectedDifficultyId, skinId)
+  }
+
+  function computeSteeringAngle() {
+    if (useKeyboardSteer) {
+      var kx = (keyRight ? 1 : 0) - (keyLeft ? 1 : 0)
+      var ky = (keyDown ? 1 : 0) - (keyUp ? 1 : 0)
+      if (kx !== 0 || ky !== 0) {
+        pointerAngle = Math.atan2(ky, kx)
+      }
+    }
+    return pointerAngle
+  }
+
+  function stepFrame(frameTime) {
+    if (!_engine || !_renderer) return
+    var dt = (isFinite(frameTime) && frameTime > 0) ? Math.min(frameTime, 0.05) : (1 / 60)
+
+    if (_engine.mode === "playing") {
+      _engine.setPlayerInput({
+        targetAngle: computeSteeringAngle(),
+        boosting: mouseBoosting || keyBoost
+      })
+    }
+
+    var state = _engine.step(dt)
+    _latestState = state
+
+    // Check player death event for best score recording
+    if (state.events && state.events.length > 0) {
+      for (var i = 0; i < state.events.length; i++) {
+        var ev = state.events[i]
+        if (ev && ev.type === "playerDied" && ev.summary) {
+          var peak = Math.max(ev.summary.score || 0, ev.summary.peakScore || 0)
+          var diffId = ev.summary.difficultyId || root.selectedDifficultyId
+          var prevBest = (root.bestScores && root.bestScores[diffId]) || 0
+          root.isNewBest = peak > prevBest
+          if (root.isNewBest) {
+            root.bestScoreRecorded(diffId, peak)
+          }
+          syncHudFromState(state)
+        }
+      }
+    }
+
+    _hudCounter = (_hudCounter + 1) % 6
+    if (_hudCounter === 0 || state.mode !== root.mode) {
+      syncHudFromState(state)
+    }
+
+    arenaCanvas.requestPaint()
+
+    _minimapCounter = (_minimapCounter + 1) % 3
+    if (_minimapCounter === 0 && (state.mode === "playing" || state.mode === "paused")) {
+      minimapCanvas.requestPaint()
+    }
+  }
+
+  function syncHudFromState(state) {
+    if (!state) return
+    root.mode = state.mode || "menu"
+
+    if (state.player) {
+      root.hudScore = Math.floor(state.player.score || state.player.mass || 0)
+      root.hudKills = state.player.kills || 0
+      root.hudBoosting = Boolean(state.player.boosting)
+      var mass = state.player.mass || 0
+      root.hudCanBoost = mass > Config.MIN_BOOST_MASS
+      root.hudBoostRatio = Math.max(0, Math.min(1, (mass - Config.MIN_BOOST_MASS) / 60))
+    }
+
+    var lb = state.leaderboard || []
+    root.hudTotalSnakes = lb.length
+    var rank = lb.length
+    for (var i = 0; i < lb.length; i++) {
+      if (lb[i].isPlayer) {
+        rank = lb[i].rank
+        break
+      }
+    }
+    root.hudRank = Math.max(1, rank)
+    root.leaderboardRows = lb.slice(0, 5)
+
+    var kf = state.killFeed || []
+    var recent = []
+    var now = state.time || 0
+    for (var j = 0; j < kf.length && recent.length < 3; j++) {
+      if (now - (kf[j].time || 0) < 6.0) {
+        recent.push(kf[j])
+      }
+    }
+    root.killFeedRows = recent
+    root.summaryData = state.summary || null
+  }
+
+  // ------------------------------------------------------------- frame loop
+
+  FrameAnimation {
+    running: root.autoRun && root.visible
+    onTriggered: root.stepFrame(frameTime)
+  }
+
+  // --------------------------------------------------------------- keyboard
+
+  Keys.onPressed: function(event) {
+    if (nameField.activeFocus) {
+      if (event.key === Qt.Key_Escape) {
+        root.forceActiveFocus()
+        event.accepted = true
+      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+        root.startRun()
+        event.accepted = true
+      }
+      return
+    }
+
+    if (event.key === Qt.Key_Escape) {
+      if (root.mode === "playing") {
+        root.togglePause()
+      } else {
+        root.closeRequested()
+      }
+      event.accepted = true
+      return
+    }
+
+    if (event.key === Qt.Key_P) {
+      if (root.mode === "playing" || root.mode === "paused") {
+        root.togglePause()
+        event.accepted = true
+        return
+      }
+    }
+
+    if (root.mode === "menu" || root.mode === "gameover") {
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+        root.startRun()
+        event.accepted = true
+        return
+      }
+    }
+
+    if (root.mode === "paused") {
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+        root.resumeRun()
+        event.accepted = true
+        return
+      }
+    }
+
+    if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
+      keyUp = true; useKeyboardSteer = true; event.accepted = true
+    } else if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
+      keyDown = true; useKeyboardSteer = true; event.accepted = true
+    } else if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
+      keyLeft = true; useKeyboardSteer = true; event.accepted = true
+    } else if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
+      keyRight = true; useKeyboardSteer = true; event.accepted = true
+    } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Shift) {
+      keyBoost = true; event.accepted = true
+    }
+  }
+
+  Keys.onReleased: function(event) {
+    if (event.key === Qt.Key_Up || event.key === Qt.Key_W) {
+      keyUp = false; event.accepted = true
+    } else if (event.key === Qt.Key_Down || event.key === Qt.Key_S) {
+      keyDown = false; event.accepted = true
+    } else if (event.key === Qt.Key_Left || event.key === Qt.Key_A) {
+      keyLeft = false; event.accepted = true
+    } else if (event.key === Qt.Key_Right || event.key === Qt.Key_D) {
+      keyRight = false; event.accepted = true
+    } else if (event.key === Qt.Key_Space || event.key === Qt.Key_Shift) {
+      keyBoost = false; event.accepted = true
+    }
+  }
+
+  // ------------------------------------------------------------- main canvas
+
+  Canvas {
+    id: arenaCanvas
+    anchors.fill: parent
+    renderStrategy: Canvas.Cooperative
+
+    onPaint: {
+      var ctx = getContext("2d")
+      if (!ctx || !root._renderer || !root._latestState) return
+      root._renderer.render(ctx, width, height, root._latestState, 1 / 60, root.currentTheme())
+    }
+  }
+
+  // Pointer steering + click boost over the playfield
+  MouseArea {
+    id: steerArea
+    anchors.fill: parent
+    enabled: root.mode === "playing"
+    hoverEnabled: true
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+    cursorShape: Qt.CrossCursor
+
+    function updateAngle(mx, my) {
+      var dx = mx - width * 0.5
+      var dy = my - height * 0.5
+      if (dx * dx + dy * dy > 16) {
+        root.pointerAngle = Math.atan2(dy, dx)
+        root.useKeyboardSteer = false
+      }
+    }
+
+    onPositionChanged: function(mouse) {
+      updateAngle(mouse.x, mouse.y)
+    }
+
+    onPressed: function(mouse) {
+      root.forceActiveFocus()
+      updateAngle(mouse.x, mouse.y)
+      root.mouseBoosting = true
+    }
+
+    onReleased: {
+      root.mouseBoosting = false
+    }
+
+    onCanceled: {
+      root.mouseBoosting = false
+    }
+  }
+
+  // ---------------------------------------------------------------- live HUD
+
+  Item {
+    id: hudLayer
+    anchors.fill: parent
+    visible: root.mode === "playing" || root.mode === "paused"
+
+    // Top-left stats + boost meter
+    Rectangle {
+      id: statsCard
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.margins: Style.space(14)
+      width: statsCol.implicitWidth + Style.space(24)
+      height: statsCol.implicitHeight + Style.space(18)
+      radius: Math.max(8, Style.cornerRadius)
+      color: root.rgba(root.colSurface, 0.84)
+      border.width: 1
+      border.color: root.rgba(root.colAccent, 0.35)
+
+      Column {
+        id: statsCol
+        anchors.centerIn: parent
+        spacing: Style.space(8)
+
+        Row {
+          spacing: Style.space(16)
+
+          Column {
+            spacing: 2
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("hud.score")
+              color: root.colSubtext
+              font.family: root.fontFamily
+              font.pixelSize: 10
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: Commons.I18n.formatNumber(root.hudScore)
+              color: root.colAccent
+              font.family: root.fontFamily
+              font.pixelSize: 16
+              font.bold: true
+            }
+          }
+
+          Column {
+            spacing: 2
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("hud.rank")
+              color: root.colSubtext
+              font.family: root.fontFamily
+              font.pixelSize: 10
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: "#" + Commons.I18n.formatNumber(root.hudRank) + "/" + Commons.I18n.formatNumber(root.hudTotalSnakes)
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 16
+              font.bold: true
+            }
+          }
+
+          Column {
+            spacing: 2
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("hud.kills")
+              color: root.colSubtext
+              font.family: root.fontFamily
+              font.pixelSize: 10
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: Commons.I18n.formatNumber(root.hudKills)
+              color: root.colWarning
+              font.family: root.fontFamily
+              font.pixelSize: 16
+              font.bold: true
+            }
+          }
+
+          Column {
+            spacing: 2
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("hud.best")
+              color: root.colSubtext
+              font.family: root.fontFamily
+              font.pixelSize: 10
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: Commons.I18n.formatNumber(Math.max(root.hudScore, root.currentBest()))
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 16
+              font.bold: true
+            }
+          }
+        }
+
+        // Boost status bar
+        Row {
+          spacing: Style.space(8)
+          Text {
+            textFormat: Text.PlainText
+            text: root.hudBoosting
+              ? strings.t("hud.boosting")
+              : (root.hudCanBoost ? strings.t("hud.boostReady") : strings.t("hud.boostLow"))
+            color: root.hudBoosting ? root.colWarning : (root.hudCanBoost ? root.colAccent : root.colMuted)
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+            anchors.verticalCenter: parent.verticalCenter
+          }
+          Rectangle {
+            width: Style.space(100)
+            height: 6
+            radius: 3
+            color: root.rgba(root.colForeground, 0.14)
+            anchors.verticalCenter: parent.verticalCenter
+
+            Rectangle {
+              width: Math.round(parent.width * root.hudBoostRatio)
+              height: parent.height
+              radius: 3
+              color: root.hudBoosting ? root.colWarning : (root.hudCanBoost ? root.colAccent : root.colMuted)
+            }
+          }
+        }
+      }
+    }
+
+    // Top-right leaderboard + quick pause/close controls
+    Column {
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.margins: Style.space(14)
+      spacing: Style.space(8)
+
+      Row {
+        anchors.right: parent.right
+        spacing: Style.space(6)
+
+        Rectangle {
+          width: pauseLabel.implicitWidth + Style.space(18)
+          height: Style.space(28)
+          radius: Math.max(6, Style.cornerRadius)
+          color: pauseMouse.containsMouse ? root.rgba(root.colAccent, 0.22) : root.rgba(root.colSurface, 0.84)
+          border.width: 1
+          border.color: root.rgba(root.colForeground, 0.22)
+
+          Text {
+            id: pauseLabel
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: strings.t("hud.pause") + " (P)"
+            color: root.colForeground
+            font.family: root.fontFamily
+            font.pixelSize: 11
+            font.bold: true
+          }
+
+          MouseArea {
+            id: pauseMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.togglePause()
+          }
+        }
+
+        Rectangle {
+          width: closeLabel.implicitWidth + Style.space(18)
+          height: Style.space(28)
+          radius: Math.max(6, Style.cornerRadius)
+          color: closeMouse.containsMouse ? root.rgba(root.colUrgent, 0.28) : root.rgba(root.colSurface, 0.84)
+          border.width: 1
+          border.color: root.rgba(root.colForeground, 0.22)
+
+          Text {
+            id: closeLabel
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "✕"
+            color: root.colForeground
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+          }
+
+          MouseArea {
+            id: closeMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.closeRequested()
+          }
+        }
+      }
+
+      Rectangle {
+        width: Style.space(196)
+        height: lbCol.implicitHeight + Style.space(18)
+        radius: Math.max(8, Style.cornerRadius)
+        color: root.rgba(root.colSurface, 0.82)
+        border.width: 1
+        border.color: root.rgba(root.colForeground, 0.16)
+
+        Column {
+          id: lbCol
+          anchors.fill: parent
+          anchors.margins: Style.space(10)
+          spacing: Style.space(4)
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("hud.leaderboard")
+            color: root.colSubtext
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.leaderboardRows
+
+            RowLayout {
+              width: lbCol.width
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                text: modelData.rank === 1 ? "♛" : ("#" + modelData.rank)
+                color: modelData.rank === 1 ? root.colWarning : (modelData.isPlayer ? root.colAccent : root.colSubtext)
+                font.family: root.fontFamily
+                font.pixelSize: 11
+                font.bold: true
+                Layout.preferredWidth: 22
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: String(modelData.name || "")
+                elide: Text.ElideRight
+                color: modelData.isPlayer ? root.colAccent : root.colForeground
+                font.family: root.fontFamily
+                font.pixelSize: 12
+                font.bold: Boolean(modelData.isPlayer)
+                Layout.fillWidth: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: Commons.I18n.formatNumber(modelData.score || 0)
+                color: modelData.isPlayer ? root.colAccent : root.colSubtext
+                font.family: root.fontFamily
+                font.pixelSize: 11
+                font.bold: Boolean(modelData.isPlayer)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Bottom-left kill feed
+    Column {
+      anchors.bottom: parent.bottom
+      anchors.left: parent.left
+      anchors.margins: Style.space(14)
+      spacing: Style.space(5)
+
+      Repeater {
+        model: root.killFeedRows
+
+        Rectangle {
+          width: kfText.implicitWidth + Style.space(16)
+          height: kfText.implicitHeight + Style.space(8)
+          radius: 6
+          color: root.rgba(root.colSurface, 0.78)
+          border.width: 1
+          border.color: (modelData.killerIsPlayer || modelData.victimIsPlayer)
+            ? root.rgba(root.colAccent, 0.5)
+            : root.rgba(root.colForeground, 0.14)
+
+          Text {
+            id: kfText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: modelData.reason === "boundary"
+              ? strings.t("hud.boundaryDeath").arg(String(modelData.victimName || ""))
+              : strings.t("hud.killedBy").arg(String(modelData.killerName || "")).arg(String(modelData.victimName || ""))
+            color: modelData.killerIsPlayer ? root.colAccent : (modelData.victimIsPlayer ? root.colUrgent : root.colForeground)
+            font.family: root.fontFamily
+            font.pixelSize: 11
+          }
+        }
+      }
+    }
+
+    // Bottom-right circular radar minimap
+    Canvas {
+      id: minimapCanvas
+      anchors.bottom: parent.bottom
+      anchors.right: parent.right
+      anchors.margins: Style.space(14)
+      width: Style.space(132)
+      height: Style.space(132)
+      renderStrategy: Canvas.Cooperative
+
+      onPaint: {
+        var ctx = getContext("2d")
+        if (!ctx || !root._renderer || !root._latestState) return
+        root._renderer.renderMinimap(ctx, width, root._latestState, root.currentTheme())
+      }
+    }
+  }
+
+  // ----------------------------------------------------------- lobby overlay
+
+  Rectangle {
+    id: lobbyBackdrop
+    anchors.fill: parent
+    visible: root.mode === "menu"
+    color: root.rgba(root.colBackground, 0.42)
+
+    // Top-right close button on lobby
+    Rectangle {
+      anchors.top: parent.top
+      anchors.right: parent.right
+      anchors.margins: Style.space(14)
+      width: Style.space(30)
+      height: Style.space(30)
+      radius: Math.max(6, Style.cornerRadius)
+      color: lobbyCloseMouse.containsMouse ? root.rgba(root.colUrgent, 0.28) : root.rgba(root.colSurface, 0.86)
+      border.width: 1
+      border.color: root.rgba(root.colForeground, 0.2)
+
+      Text {
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "✕"
+        color: root.colForeground
+        font.family: root.fontFamily
+        font.pixelSize: 13
+        font.bold: true
+      }
+
+      MouseArea {
+        id: lobbyCloseMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.closeRequested()
+      }
+    }
+
+    Rectangle {
+      id: lobbyCard
+      anchors.centerIn: parent
+      width: Math.min(parent.width - Style.space(36), Style.space(470))
+      height: lobbyCol.implicitHeight + Style.space(36)
+      radius: Math.max(10, Style.cornerRadius)
+      color: root.rgba(root.colSurface, 0.94)
+      border.width: 1
+      border.color: root.rgba(root.colAccent, 0.45)
+
+      Column {
+        id: lobbyCol
+        anchors.fill: parent
+        anchors.margins: Style.space(20)
+        spacing: Style.space(14)
+
+        // Header
+        Column {
+          width: parent.width
+          spacing: Style.space(4)
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            textFormat: Text.PlainText
+            text: strings.t("title")
+            color: root.colAccent
+            font.family: root.fontFamily
+            font.pixelSize: 24
+            font.bold: true
+            font.letterSpacing: 2.0
+          }
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: strings.t("subtitle")
+            color: root.colSubtext
+            font.family: root.fontFamily
+            font.pixelSize: 12
+          }
+        }
+
+        // Pilot name field
+        Column {
+          width: parent.width
+          spacing: Style.space(5)
+
+          RowLayout {
+            width: parent.width
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("lobby.playerName")
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 12
+              font.bold: true
+              Layout.fillWidth: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("lobby.best")
+                .arg(strings.t("difficulty." + root.selectedDifficultyId))
+                .arg(Commons.I18n.formatNumber(root.currentBest()))
+              color: root.colWarning
+              font.family: root.fontFamily
+              font.pixelSize: 11
+              font.bold: true
+            }
+          }
+
+          Rectangle {
+            width: parent.width
+            height: Style.space(34)
+            radius: Math.max(6, Style.cornerRadius)
+            color: root.rgba(root.colBackground, 0.85)
+            border.width: nameField.activeFocus ? 2 : 1
+            border.color: nameField.activeFocus ? root.colAccent : root.rgba(root.colForeground, 0.24)
+
+            TextInput {
+              id: nameField
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              verticalAlignment: TextInput.AlignVCenter
+              text: root.playerName
+              maximumLength: 18
+              color: root.colForeground
+              selectionColor: root.rgba(root.colAccent, 0.35)
+              selectedTextColor: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 13
+              clip: true
+            }
+          }
+        }
+
+        // Difficulty selector
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("lobby.difficulty")
+            color: root.colForeground
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+          }
+
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Repeater {
+              model: root.difficultiesList
+
+              Rectangle {
+                property bool chosen: root.selectedDifficultyId === modelData.id
+                width: Math.floor((lobbyCol.width - Style.space(16)) / 3)
+                height: Style.space(34)
+                radius: Math.max(6, Style.cornerRadius)
+                color: chosen
+                  ? root.rgba(root.colAccent, 0.22)
+                  : (diffMouse.containsMouse ? root.rgba(root.colForeground, 0.1) : root.rgba(root.colBackground, 0.7))
+                border.width: chosen ? 1.5 : 1
+                border.color: chosen ? root.colAccent : root.rgba(root.colForeground, 0.18)
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: strings.t(modelData.labelKey)
+                  color: chosen ? root.colAccent : root.colForeground
+                  font.family: root.fontFamily
+                  font.pixelSize: 12
+                  font.bold: chosen
+                }
+
+                MouseArea {
+                  id: diffMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.selectDifficulty(modelData.id)
+                }
+              }
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("difficulty." + root.selectedDifficultyId + "Desc")
+            color: root.colSubtext
+            font.family: root.fontFamily
+            font.pixelSize: 11
+          }
+        }
+
+        // Skin swatches
+        Column {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("lobby.skin")
+            color: root.colForeground
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+          }
+
+          Flow {
+            width: parent.width
+            spacing: Style.space(7)
+
+            Repeater {
+              model: root.skinsList
+
+              Rectangle {
+                property bool chosen: root.selectedSkinId === modelData.id
+                width: skinRow.implicitWidth + Style.space(14)
+                height: Style.space(26)
+                radius: 13
+                color: chosen
+                  ? root.rgba(root.colAccent, 0.2)
+                  : (skinMouse.containsMouse ? root.rgba(root.colForeground, 0.1) : root.rgba(root.colBackground, 0.7))
+                border.width: chosen ? 1.5 : 1
+                border.color: chosen ? root.colAccent : root.rgba(root.colForeground, 0.18)
+
+                Row {
+                  id: skinRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(5)
+
+                  Row {
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: -3
+                    Rectangle {
+                      width: 10; height: 10; radius: 5
+                      color: root.skinPreviewColor(modelData, 0)
+                      border.width: 1
+                      border.color: root.rgba(root.colBackground, 0.6)
+                    }
+                    Rectangle {
+                      width: 10; height: 10; radius: 5
+                      color: root.skinPreviewColor(modelData, 1)
+                      border.width: 1
+                      border.color: root.rgba(root.colBackground, 0.6)
+                    }
+                  }
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: modelData.id === "theme-match" ? strings.t("skin.themeMatch") : modelData.name
+                    color: chosen ? root.colAccent : root.colForeground
+                    font.family: root.fontFamily
+                    font.pixelSize: 11
+                    font.bold: chosen
+                  }
+                }
+
+                MouseArea {
+                  id: skinMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.selectSkin(modelData.id)
+                }
+              }
+            }
+          }
+        }
+
+        // Play button
+        Rectangle {
+          width: parent.width
+          height: Style.space(42)
+          radius: Math.max(8, Style.cornerRadius)
+          color: playMouse.pressed
+            ? root.rgba(root.colAccent, 0.8)
+            : (playMouse.containsMouse ? root.rgba(root.colAccent, 0.92) : root.colAccent)
+          scale: playMouse.pressed ? 0.985 : 1.0
+          Behavior on scale { NumberAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: strings.t("lobby.play")
+            color: root.contrastOn(root.colAccent)
+            font.family: root.fontFamily
+            font.pixelSize: 15
+            font.bold: true
+            font.letterSpacing: 1.5
+          }
+
+          MouseArea {
+            id: playMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.startRun()
+          }
+        }
+
+        // Controls hint
+        Text {
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          textFormat: Text.PlainText
+          text: strings.t("lobby.controls")
+          color: root.colSubtext
+          font.family: root.fontFamily
+          font.pixelSize: 11
+        }
+      }
+    }
+  }
+
+  // ----------------------------------------------------------- pause overlay
+
+  Rectangle {
+    anchors.fill: parent
+    visible: root.mode === "paused"
+    color: root.rgba(root.colBackground, 0.56)
+
+    Rectangle {
+      anchors.centerIn: parent
+      width: Style.space(300)
+      height: pauseCol.implicitHeight + Style.space(36)
+      radius: Math.max(10, Style.cornerRadius)
+      color: root.rgba(root.colSurface, 0.96)
+      border.width: 1
+      border.color: root.rgba(root.colAccent, 0.45)
+
+      Column {
+        id: pauseCol
+        anchors.fill: parent
+        anchors.margins: Style.space(20)
+        spacing: Style.space(10)
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: strings.t("pause.title")
+          color: root.colAccent
+          font.family: root.fontFamily
+          font.pixelSize: 20
+          font.bold: true
+          font.letterSpacing: 1.5
+        }
+
+        Text {
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          textFormat: Text.PlainText
+          text: strings.t("pause.subtitle")
+          color: root.colMuted
+          font.family: root.fontFamily
+          font.pixelSize: 11
+        }
+
+        Item { width: 1; height: 4 }
+
+        // Resume
+        Rectangle {
+          width: parent.width
+          height: Style.space(36)
+          radius: Math.max(6, Style.cornerRadius)
+          color: resumeMouse.containsMouse ? root.rgba(root.colAccent, 0.9) : root.colAccent
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: strings.t("pause.resume")
+            color: root.contrastOn(root.colAccent)
+            font.family: root.fontFamily
+            font.pixelSize: 13
+            font.bold: true
+          }
+
+          MouseArea {
+            id: resumeMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.resumeRun()
+          }
+        }
+
+        // Restart
+        Rectangle {
+          width: parent.width
+          height: Style.space(34)
+          radius: Math.max(6, Style.cornerRadius)
+          color: restartMouse.containsMouse ? root.rgba(root.colForeground, 0.14) : root.rgba(root.colBackground, 0.75)
+          border.width: 1
+          border.color: root.rgba(root.colForeground, 0.2)
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: strings.t("pause.restart")
+            color: root.colForeground
+            font.family: root.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+          }
+
+          MouseArea {
+            id: restartMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.startRun()
+          }
+        }
+
+        // Lobby + Close row
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Rectangle {
+            width: Math.floor((pauseCol.width - Style.space(8)) / 2)
+            height: Style.space(32)
+            radius: Math.max(6, Style.cornerRadius)
+            color: pLobbyMouse.containsMouse ? root.rgba(root.colForeground, 0.14) : root.rgba(root.colBackground, 0.75)
+            border.width: 1
+            border.color: root.rgba(root.colForeground, 0.2)
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: strings.t("pause.lobby")
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 12
+            }
+
+            MouseArea {
+              id: pLobbyMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.goToLobby()
+            }
+          }
+
+          Rectangle {
+            width: Math.floor((pauseCol.width - Style.space(8)) / 2)
+            height: Style.space(32)
+            radius: Math.max(6, Style.cornerRadius)
+            color: pCloseMouse.containsMouse ? root.rgba(root.colUrgent, 0.25) : root.rgba(root.colBackground, 0.75)
+            border.width: 1
+            border.color: root.rgba(root.colUrgent, 0.35)
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: strings.t("pause.close")
+              color: root.colUrgent
+              font.family: root.fontFamily
+              font.pixelSize: 12
+            }
+
+            MouseArea {
+              id: pCloseMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.closeRequested()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------- game over overlay
+
+  Rectangle {
+    anchors.fill: parent
+    visible: root.mode === "gameover"
+    color: root.rgba(root.colBackground, 0.56)
+
+    Rectangle {
+      anchors.centerIn: parent
+      width: Style.space(360)
+      height: overCol.implicitHeight + Style.space(36)
+      radius: Math.max(10, Style.cornerRadius)
+      color: root.rgba(root.colSurface, 0.96)
+      border.width: 1
+      border.color: root.rgba(root.colUrgent, 0.5)
+
+      Column {
+        id: overCol
+        anchors.fill: parent
+        anchors.margins: Style.space(20)
+        spacing: Style.space(12)
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: strings.t("gameover.title")
+          color: root.colUrgent
+          font.family: root.fontFamily
+          font.pixelSize: 22
+          font.bold: true
+          font.letterSpacing: 1.5
+        }
+
+        Rectangle {
+          anchors.horizontalCenter: parent.horizontalCenter
+          visible: root.isNewBest
+          width: nbText.implicitWidth + Style.space(16)
+          height: Style.space(22)
+          radius: 11
+          color: root.rgba(root.colWarning, 0.2)
+          border.width: 1
+          border.color: root.colWarning
+
+          Text {
+            id: nbText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: strings.t("gameover.newBest")
+            color: root.colWarning
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+          }
+        }
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: root.summaryData && root.summaryData.reason === "boundary"
+            ? strings.t("gameover.boundary")
+            : strings.t("gameover.eliminatedBy").arg(String((root.summaryData && root.summaryData.eliminatedBy) || "Bot"))
+          color: root.colMuted
+          font.family: root.fontFamily
+          font.pixelSize: 12
+        }
+
+        GridLayout {
+          width: parent.width
+          columns: 2
+          columnSpacing: Style.space(10)
+          rowSpacing: Style.space(8)
+
+          Repeater {
+            model: [
+              {
+                label: strings.t("gameover.finalScore"),
+                value: Commons.I18n.formatNumber((root.summaryData && root.summaryData.score) || 0),
+                tint: root.colAccent
+              },
+              {
+                label: strings.t("gameover.peakScore"),
+                value: Commons.I18n.formatNumber((root.summaryData && root.summaryData.peakScore) || 0),
+                tint: root.colForeground
+              },
+              {
+                label: strings.t("gameover.bestRank"),
+                value: "#" + Commons.I18n.formatNumber((root.summaryData && root.summaryData.bestRank) || 1),
+                tint: root.colWarning
+              },
+              {
+                label: strings.t("gameover.kills"),
+                value: Commons.I18n.formatNumber((root.summaryData && root.summaryData.kills) || 0),
+                tint: root.colForeground
+              }
+            ]
+
+            Rectangle {
+              Layout.fillWidth: true
+              height: Style.space(48)
+              radius: Math.max(6, Style.cornerRadius)
+              color: root.rgba(root.colBackground, 0.72)
+              border.width: 1
+              border.color: root.rgba(root.colForeground, 0.14)
+
+              Column {
+                anchors.centerIn: parent
+                spacing: 2
+
+                Text {
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  textFormat: Text.PlainText
+                  text: modelData.label
+                  color: root.colMuted
+                  font.family: root.fontFamily
+                  font.pixelSize: 10
+                }
+
+                Text {
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  textFormat: Text.PlainText
+                  text: modelData.value
+                  color: modelData.tint
+                  font.family: root.fontFamily
+                  font.pixelSize: 16
+                  font.bold: true
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
+          text: strings.t("gameover.time") + ": " + root.formatDuration(root.summaryData && root.summaryData.survivalTime)
+          color: root.colMuted
+          font.family: root.fontFamily
+          font.pixelSize: 11
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Rectangle {
+            width: Math.floor((overCol.width - Style.space(8)) * 0.62)
+            height: Style.space(38)
+            radius: Math.max(6, Style.cornerRadius)
+            color: againMouse.containsMouse ? root.rgba(root.colAccent, 0.9) : root.colAccent
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: strings.t("gameover.playAgain")
+              color: root.contrastOn(root.colAccent)
+              font.family: root.fontFamily
+              font.pixelSize: 13
+              font.bold: true
+            }
+
+            MouseArea {
+              id: againMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.startRun()
+            }
+          }
+
+          Rectangle {
+            width: Math.floor((overCol.width - Style.space(8)) * 0.38)
+            height: Style.space(38)
+            radius: Math.max(6, Style.cornerRadius)
+            color: oLobbyMouse.containsMouse ? root.rgba(root.colForeground, 0.14) : root.rgba(root.colBackground, 0.75)
+            border.width: 1
+            border.color: root.rgba(root.colForeground, 0.2)
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: strings.t("gameover.lobby")
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 13
+            }
+
+            MouseArea {
+              id: oLobbyMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.goToLobby()
+            }
+          }
+        }
+      }
+    }
+  }
+}
