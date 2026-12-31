@@ -44,7 +44,7 @@ export class GameRenderer {
       initialized: false,
     };
 
-    this._elapsed = 0;
+    this._cameraTime = 0;
     this._attractOrbitAngle = 0;
     this._colorCache = new Map();
     this._themeCacheKey = '';
@@ -59,24 +59,26 @@ export class GameRenderer {
 
   resetCamera() {
     this.camera.initialized = false;
+    this._cameraTime = 0;
   }
 
-  render(ctx, width, height, state, dt, theme) {
+  render(ctx, width, height, state, theme) {
     if (!ctx || !state || width <= 0 || height <= 0) return;
 
     this.width = width;
     this.height = height;
 
-    const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.05) : 1 / 60;
-    if (state.mode !== 'paused') {
-      this._elapsed += safeDt;
-    }
-
     const arenaRadius = state.arenaRadius || ARENA_RADIUS;
-    const time = Number.isFinite(state.time) ? state.time : this._elapsed;
+    const time = state.time;
     const pal = this._normalizeTheme(theme);
 
-    this._updateCamera(state, safeDt, arenaRadius);
+    // Paint requests can coalesce or repeat. Follow elapsed simulation time once,
+    // so a resize or a theme repaint cannot move the camera under a paused snake.
+    const dt = clamp(time - this._cameraTime, 0, 0.05);
+    this._cameraTime = time;
+    if (!this.camera.initialized || dt > 0) {
+      this._updateCamera(state, dt, arenaRadius);
+    }
 
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -148,7 +150,7 @@ export class GameRenderer {
     if (!ctx || !state || size <= 0) return;
 
     const arenaRadius = state.arenaRadius || ARENA_RADIUS;
-    const time = Number.isFinite(state.time) ? state.time : this._elapsed;
+    const time = state.time;
     const pal = this._normalizeTheme(theme);
 
     const cx = size * 0.5;
@@ -562,7 +564,9 @@ export class GameRenderer {
         ctx.lineTo(cx + w2, cy - r2);
       }
     }
-    ctx.lineWidth = 1.1 / Math.max(0.65, zoom);
+    // Qt's rasterizer gets much slower on this many joined edges above one
+    // screen pixel. Leave a little room for transform rounding at any zoom.
+    ctx.lineWidth = 0.99 / Math.max(0.65, zoom);
     ctx.strokeStyle = pal.gridStroke;
     ctx.stroke();
 

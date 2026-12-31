@@ -67,6 +67,7 @@ export class GameEngine {
 
     this._foodQueryScratch = [];
     this._segQueryScratch = [];
+    this._segmentEntries = [];
   }
 
   /**
@@ -665,6 +666,7 @@ export class GameEngine {
   _rebuildSegmentGrid() {
     this.segmentGrid.clear();
     let maxRadius = 16;
+    let count = 0;
 
     for (let s = 0; s < this.snakes.length; s++) {
       const snake = this.snakes[s];
@@ -676,22 +678,26 @@ export class GameEngine {
       const segs = snake.segments;
       for (let i = 0; i < segs.length; i++) {
         const seg = segs[i];
-        this.segmentGrid.insert(
-          {
-            snakeId: snake.id,
-            snake,
-            x: seg.x,
-            y: seg.y,
-            radius: snake.radius,
-            index: i,
-            isHead: i === 0,
-          },
-          seg.x,
-          seg.y
-        );
+        // AI queries the previous tick while snakes move in turn. Reuse the
+        // snapshots only here, after movement, rather than indexing live segments.
+        let entry = this._segmentEntries[count];
+        if (!entry) {
+          entry = {};
+          this._segmentEntries.push(entry);
+        }
+        count++;
+        entry.snakeId = snake.id;
+        entry.snake = snake;
+        entry.x = seg.x;
+        entry.y = seg.y;
+        entry.radius = snake.radius;
+        entry.index = i;
+        entry.isHead = i === 0;
+        this.segmentGrid.insert(entry, seg.x, seg.y);
       }
     }
 
+    this._segmentEntries.length = count;
     this._maxSnakeRadius = maxRadius;
   }
 

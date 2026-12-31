@@ -98,8 +98,15 @@ Item {
   property real hudBoostRatio: 1.0
   property var summaryData: null
   property bool isNewBest: false
-  property real _lastDt: 1 / 60
-  property var _cachedTheme: null
+  readonly property var arenaTheme: currentTheme()
+
+  onArenaThemeChanged: {
+    // The frame loop sleeps during pause, but the theme is still live.
+    if (autoRun && mode === "paused") {
+      arenaCanvas.requestPaint()
+      minimapCanvas.requestPaint()
+    }
+  }
 
   ListModel { id: leaderboardModel }
   ListModel { id: killFeedModel }
@@ -254,10 +261,8 @@ Item {
     return pointerAngle
   }
 
-  function stepFrame(frameTime) {
+  function stepFrame(dt) {
     if (!_engine || !_renderer) return
-    var dt = (isFinite(frameTime) && frameTime > 0) ? Math.min(frameTime, 0.05) : (1 / 60)
-    root._lastDt = dt
 
     if (_engine.mode === "playing") {
       _engine.setPlayerInput({
@@ -377,8 +382,20 @@ Item {
   // ------------------------------------------------------------- frame loop
 
   FrameAnimation {
-    running: root.autoRun && root.visible
-    onTriggered: root.stepFrame(frameTime)
+    running: root.autoRun && root.visible && root.mode !== "paused"
+
+    // Average out early/late callbacks without buffering input or locking to 60 Hz.
+    // Seed each activation from the display so time spent hidden never moves the snake.
+    property real stepSeconds: 0
+    onRunningChanged: stepSeconds = 0
+    onTriggered: {
+      if (stepSeconds === 0) {
+        stepSeconds = 1 / (root.Screen.refreshRate || 60)
+      } else if (frameTime > 0 && isFinite(frameTime)) {
+        stepSeconds += (Math.min(frameTime, 0.05) - stepSeconds) * 0.25
+      }
+      root.stepFrame(stepSeconds)
+    }
   }
 
   // --------------------------------------------------------------- keyboard
@@ -494,13 +511,13 @@ Item {
   Canvas {
     id: arenaCanvas
     anchors.fill: parent
-    renderTarget: Canvas.FramebufferObject
+    renderTarget: Canvas.Image
     renderStrategy: Canvas.Immediate
 
     onPaint: {
       var ctx = getContext("2d")
       if (!ctx || !root._renderer || !root._latestState) return
-      root._renderer.render(ctx, width, height, root._latestState, root._lastDt, root.currentTheme())
+      root._renderer.render(ctx, width, height, root._latestState, root.arenaTheme)
     }
   }
 
@@ -865,13 +882,13 @@ Item {
       anchors.margins: Style.space(14)
       width: Style.space(132)
       height: Style.space(132)
-      renderTarget: Canvas.FramebufferObject
+      renderTarget: Canvas.Image
       renderStrategy: Canvas.Immediate
 
       onPaint: {
         var ctx = getContext("2d")
         if (!ctx || !root._renderer || !root._latestState) return
-        root._renderer.renderMinimap(ctx, width, root._latestState, root.currentTheme())
+        root._renderer.renderMinimap(ctx, width, root._latestState, root.arenaTheme)
       }
     }
   }

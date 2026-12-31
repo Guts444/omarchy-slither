@@ -2,8 +2,10 @@
  * Uniform 2D spatial hash grid for fast broadphase radius and rectangle queries.
  */
 
-const CELL_OFFSET = 1048576; // 2^20
-const CELL_STRIDE = 2097152; // 2^21 (max safe key < 2^43)
+// Direct array lookups cover the arena plus lookahead at 160 units per cell.
+// Keep distinct string keys for outliers and grids with smaller cell sizes.
+const CELL_OFFSET = 32;
+const CELL_STRIDE = CELL_OFFSET * 2;
 
 export class SpatialGrid {
   /**
@@ -15,9 +17,10 @@ export class SpatialGrid {
     }
     this.cellSize = cellSize;
     this.invCellSize = 1 / cellSize;
-    this.cells = new Map();
+    this.cells = new Array(CELL_STRIDE * CELL_STRIDE);
     this.activeCells = [];
     this.entries = [];
+    this.count = 0;
   }
 
   /**
@@ -25,11 +28,15 @@ export class SpatialGrid {
    */
   clear() {
     for (let i = 0; i < this.activeCells.length; i++) {
-      this.activeCells[i].length = 0;
+      const key = this.activeCells[i];
+      if (typeof key === 'number') this.cells[key].length = 0;
+      else delete this.cells[key];
     }
     this.activeCells.length = 0;
-    this.cells.clear();
-    this.entries.length = 0;
+
+    // Release entity references but keep the coordinate records for next tick.
+    for (let i = 0; i < this.count; i++) this.entries[i].item = null;
+    this.count = 0;
   }
 
   /**
@@ -63,16 +70,24 @@ export class SpatialGrid {
     const cy = Math.floor(y * this.invCellSize);
     const key = this._key(cx, cy);
 
-    let bucket = this.cells.get(key);
+    let bucket = this.cells[key];
     if (!bucket) {
       bucket = [];
-      this.cells.set(key, bucket);
-      this.activeCells.push(bucket);
+      this.cells[key] = bucket;
     }
+    if (!bucket.length) this.activeCells.push(key);
 
-    const entry = { item, x, y };
+    let entry = this.entries[this.count];
+    if (!entry) {
+      entry = { item, x, y };
+      this.entries.push(entry);
+    } else {
+      entry.item = item;
+      entry.x = x;
+      entry.y = y;
+    }
+    this.count++;
     bucket.push(entry);
-    this.entries.push(entry);
   }
 
   /**
@@ -98,8 +113,8 @@ export class SpatialGrid {
     const cellSpan = (maxCx - minCx + 1) * (maxCy - minCy + 1);
 
     // Avoid scanning vast empty cell grids when radius covers more cells than total items.
-    if (cellSpan > this.entries.length * 2 + 16) {
-      for (let i = 0; i < this.entries.length; i++) {
+    if (cellSpan > this.count * 2 + 16) {
+      for (let i = 0; i < this.count; i++) {
         const entry = this.entries[i];
         const dx = entry.x - x;
         const dy = entry.y - y;
@@ -112,7 +127,7 @@ export class SpatialGrid {
 
     for (let cx = minCx; cx <= maxCx; cx++) {
       for (let cy = minCy; cy <= maxCy; cy++) {
-        const bucket = this.cells.get(this._key(cx, cy));
+        const bucket = this.cells[this._key(cx, cy)];
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           const entry = bucket[i];
@@ -157,7 +172,7 @@ export class SpatialGrid {
 
     for (let cx = minCx; cx <= maxCx; cx++) {
       for (let cy = minCy; cy <= maxCy; cy++) {
-        const bucket = this.cells.get(this._key(cx, cy));
+        const bucket = this.cells[this._key(cx, cy)];
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
           out.push(bucket[i].item);
