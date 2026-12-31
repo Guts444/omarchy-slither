@@ -1,6 +1,6 @@
 # Slither Arena for Omarchy
 
-A fast, offline neo-arcade Slither.io arena running natively inside `omarchy-shell` as a centered desktop overlay and top-bar widget.
+A fast, offline neo-arcade Slither arena running natively inside `omarchy-shell` as a centered desktop overlay and top-bar widget.
 
 ![Slither Arena preview](preview.png)
 

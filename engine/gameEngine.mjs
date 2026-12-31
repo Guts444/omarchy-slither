@@ -20,7 +20,7 @@ const MAX_PARTICLES = 280;
 const MAX_KILL_FEED = 8;
 
 /**
- * Deterministic, DOM-free core Slither.io simulation engine.
+ * Deterministic, DOM-free core Slither simulation engine.
  */
 export class GameEngine {
   /**

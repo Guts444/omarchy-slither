@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Guts444",
   "license": "MIT",
-  "description": "A fast neo-arcade Slither.io arena right inside your Omarchy desktop. Steer with mouse or keyboard, boost to cut off smart AI bots across three difficulties, track the king on the live radar minimap, and follow your live Omarchy theme.",
+  "description": "A fast neo-arcade Slither arena right inside your Omarchy desktop. Steer with mouse or keyboard, boost to cut off smart AI bots across three difficulties, track the king on the live radar minimap, and follow your live Omarchy theme.",
   "kinds": [
     "panel",
     "bar-widget"
