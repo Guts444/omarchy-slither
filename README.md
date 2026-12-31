@@ -45,8 +45,14 @@ bindd = SUPER SHIFT, G, Slither Arena, exec, omarchy-shell shell toggle io.githu
 | --- | --- |
 | **Steer** | Mouse pointer, `WASD`, or `Arrow` keys |
 | **Boost** | `Left Click`, `Right Click`, `Space`, or `Shift` (requires > 18 mass) |
+| **FPS and frame time** | `F3` or the **Show FPS** switch in the lobby |
 | **Pause / Resume** | `P` (or `Esc` while playing) |
 | **Close overlay** | `Esc` (from lobby, pause, or game over) or click outside the arena |
+
+The optional counter starts off and stays set across matches until the plugin reloads.
+It shows arena frames per second, average frame time and the longest frame interval
+in each one-second sample. It uses raw Canvas timestamps before movement smoothing.
+Pausing freezes the last reading. Resuming or changing difficulty starts a fresh sample.
 
 ## Dependencies
 

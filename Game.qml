@@ -11,6 +11,7 @@ Item {
   focus: true
 
   property bool autoRun: false
+  property bool showPerformance: false
 
   property string fontFamily: "sans-serif"
   property color colBackground: "#101315"
@@ -381,7 +382,61 @@ Item {
     root.summaryData = state.summary || null
   }
 
+  // Measure the intervals between arena frames before simulation smoothing.
+  // Only publish once per second so text layout doesn't affect every frame.
+  QtObject {
+    id: meter
+    property real start: 0
+    property int frames: 0
+    property real longest: 0
+    property real fps: 0
+    property real averageMs: 0
+    property real maxMs: 0
+    readonly property string readout: fps > 0
+      ? strings.t("hud.performance")
+          .arg(Commons.I18n.formatNumber(fps, 1))
+          .arg(Commons.I18n.formatNumber(averageMs, 2))
+          .arg(Commons.I18n.formatNumber(maxMs, 0))
+      : "— FPS  ·  — ms"
+
+    function reset() {
+      start = 0
+      fps = 0
+    }
+
+    function sample(timestamp, elapsed) {
+      if (!start || elapsed < 0) {
+        start = timestamp
+        frames = 0
+        longest = 0
+        return
+      }
+      frames++
+      longest = Math.max(longest, elapsed)
+      var duration = timestamp - start
+      if (duration < 1000) return
+      fps = 1000 * frames / duration
+      averageMs = duration / frames
+      maxMs = longest
+      start = timestamp
+      frames = 0
+      longest = 0
+    }
+  }
+
+  onShowPerformanceChanged: meter.reset()
+  onSelectedDifficultyIdChanged: meter.reset()
+  onModeChanged: if (mode !== "paused") meter.reset()
+
   // --------------------------------------------------------------- keyboard
+
+  // Handle F3 even when the lobby's name field has keyboard focus.
+  Keys.onPressed: function(event) {
+    if (event.key === Qt.Key_F3) {
+      if (!event.isAutoRepeat) root.showPerformance = !root.showPerformance
+      event.accepted = true
+    }
+  }
 
   // Always-visible dedicated key catcher so Wayland focus never lands on a hidden TextInput.
   Item {
@@ -506,6 +561,7 @@ Item {
 
     onAnimatingChanged: {
       if (animating) {
+        meter.reset()
         lastTimestamp = 0
         stepSeconds = 1 / (root.Screen.refreshRate || 60)
         pendingFrame = requestAnimationFrame(drawFrame)
@@ -519,6 +575,7 @@ Item {
       pendingFrame = -1
       if (!animating) return
       var elapsed = timestamp - lastTimestamp
+      if (root.showPerformance) meter.sample(timestamp, elapsed)
       if (lastTimestamp && elapsed > 0) {
         stepSeconds += (Math.min(elapsed, 50) / 1000 - stepSeconds) * 0.25
       }
@@ -719,6 +776,30 @@ Item {
             }
           }
         }
+      }
+    }
+
+    Rectangle {
+      visible: root.showPerformance
+      anchors.top: statsCard.bottom
+      anchors.topMargin: Style.space(6)
+      anchors.left: statsCard.left
+      width: Math.max(statsCard.width, performanceText.implicitWidth + Style.space(20))
+      height: performanceText.implicitHeight + Style.space(12)
+      radius: Math.max(6, Style.cornerRadius)
+      color: root.rgba(root.colSurface, 0.88)
+      border.width: 1
+      border.color: root.rgba(root.colAccent, 0.35)
+
+      Text {
+        id: performanceText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: meter.readout
+        font.family: root.fontFamily
+        font.pixelSize: 11
+        font.bold: true
+        color: root.colForeground
       }
     }
 
@@ -1056,13 +1137,58 @@ Item {
           width: parent.width
           spacing: Style.space(6)
 
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("lobby.difficulty")
-            color: root.colForeground
-            font.family: root.fontFamily
-            font.pixelSize: 12
-            font.bold: true
+          RowLayout {
+            width: parent.width
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: strings.t("lobby.difficulty")
+              color: root.colForeground
+              font.family: root.fontFamily
+              font.pixelSize: 12
+              font.bold: true
+            }
+
+            MouseArea {
+              id: meterMouse
+              implicitWidth: toggleRow.implicitWidth
+              implicitHeight: toggleRow.implicitHeight + Style.space(4)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.showPerformance = !root.showPerformance
+
+              Row {
+                id: toggleRow
+                anchors.centerIn: parent
+                spacing: Style.space(6)
+
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: root.showPerformance ? meter.readout : strings.t("lobby.performance")
+                  color: root.showPerformance || meterMouse.containsMouse ? root.colAccent : root.colSubtext
+                  font.family: root.fontFamily
+                  font.pixelSize: 11
+                }
+
+                Rectangle {
+                  width: Style.space(26)
+                  height: Style.space(14)
+                  radius: height / 2
+                  color: root.showPerformance ? root.colAccent : root.rgba(root.colForeground, 0.26)
+
+                  Rectangle {
+                    x: root.showPerformance ? parent.width - width - 2 : 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.height - 4
+                    height: width
+                    radius: width / 2
+                    color: root.showPerformance ? root.contrastOn(root.colAccent) : root.colForeground
+                  }
+                }
+              }
+            }
           }
 
           Row {
