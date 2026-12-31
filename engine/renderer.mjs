@@ -131,7 +131,7 @@ export class GameRenderer {
     this._drawParticles(ctx, state.particles, bounds, pal);
 
     // 6. Snakes rendered tail-to-head (player drawn on top)
-    this._drawSnakes(ctx, state.snakes, state.kingId, bounds, time, pal);
+    this._drawSnakes(ctx, state.snakes, state.kingId, bounds, time, pal, state.player);
 
     // 7. Floating nameplates & king crown
     this._drawNameplatesAndCrowns(ctx, state.snakes, state.kingId, bounds, time, pal);
@@ -367,6 +367,7 @@ export class GameRenderer {
       themeMatchSkin,
       gridStroke: this._rgba(accentRgb, isDark ? 0.1 : 0.14),
       beaconStroke: this._rgba(accentRgb, isDark ? 0.12 : 0.18),
+      scaleRim: isDark ? 'rgba(4, 8, 18, 0.44)' : 'rgba(15, 23, 42, 0.24)',
       rimStyle: isDark ? 'rgba(4, 8, 18, 0.48)' : 'rgba(15, 23, 42, 0.25)',
       plateBgPlayer: this._rgba(bgRgb, 0.84),
       plateBgBot: this._rgba(bgRgb, 0.72),
@@ -734,10 +735,12 @@ export class GameRenderer {
     ctx.restore();
   }
 
-  _drawSnakes(ctx, snakes, kingId, bounds, time, pal) {
+  _drawSnakes(ctx, snakes, kingId, bounds, time, pal, player) {
     if (!Array.isArray(snakes) || snakes.length === 0) return;
 
-    const ordered = [];
+    const focus = player && player.alive ? player : this.camera;
+    const detailRadius = 0.4 * Math.min(this.width, this.height) / this.camera.zoom;
+    const detailRadiusSq = detailRadius * detailRadius;
     let playerSnake = null;
     for (let i = 0; i < snakes.length; i += 1) {
       const s = snakes[i];
@@ -745,13 +748,11 @@ export class GameRenderer {
       if (s.isPlayer) {
         playerSnake = s;
       } else {
-        ordered.push(s);
+        this._drawSingleSnake(ctx, s, s.id === kingId, bounds, time, pal, focus, detailRadiusSq);
       }
     }
-    if (playerSnake) ordered.push(playerSnake);
-
-    for (let i = 0; i < ordered.length; i += 1) {
-      this._drawSingleSnake(ctx, ordered[i], ordered[i].id === kingId, bounds, time, pal);
+    if (playerSnake) {
+      this._drawSingleSnake(ctx, playerSnake, playerSnake.id === kingId, bounds, time, pal, focus, detailRadiusSq);
     }
   }
 
@@ -774,7 +775,7 @@ export class GameRenderer {
     );
   }
 
-  _drawSingleSnake(ctx, snake, isKing, bounds, time, pal) {
+  _drawSingleSnake(ctx, snake, isKing, bounds, time, pal, focus, detailRadiusSq) {
     const segments = snake.segments;
     const len = segments.length;
     const baseRadius = snake.radius || 12;
@@ -801,7 +802,7 @@ export class GameRenderer {
     ctx.lineJoin = 'round';
     ctx.beginPath();
     ctx.moveTo(segments[0].x, segments[0].y);
-    const glowStride = len > 100 ? 2 : 1;
+    const glowStride = !snake.isPlayer && len > 100 ? 2 : 1;
     for (let i = glowStride; i < len; i += glowStride) {
       ctx.lineTo(segments[i].x, segments[i].y);
     }
@@ -833,62 +834,72 @@ export class GameRenderer {
     }
     ctx.restore();
 
-    // 1b. Single smooth dark contour stroke under the body (replaces N per-segment rim arcs!)
-    ctx.strokeStyle = pal.rimStyle;
-    ctx.lineWidth = baseRadius * 2.0 + 2.4;
-    ctx.stroke();
+    // Bots share a single outline. The player gets individual scale rims below.
+    if (!snake.isPlayer) {
+      ctx.strokeStyle = pal.rimStyle;
+      ctx.lineWidth = baseRadius * 2.0 + 2.4;
+      ctx.stroke();
+    }
 
     // 2. Boost speed-stream slipstream lines
     if (boosting && len >= 4) {
       this._drawBoostSpeedTrail(ctx, snake, glowColor, baseRadius, time, pal);
     }
 
-    // 3. Body segments tail-to-head (smart striding on thick long snakes keeps 75+ FPS silky)
+    // Draw tail to head. Test each bot segment so a nearby coil stays detailed
+    // even when its head is off screen. Anchor skips to the head as the tail grows.
     const taperCount = Math.min(12, Math.max(4, Math.floor(len * 0.24)));
-    const { minX, maxX, minY, maxY } = bounds;
-    const cullPad = baseRadius * 2.2;
-    const bodyStep = (baseRadius >= 15 && len > 50) ? 2 : 1;
+    // The world bounds include a wide margin for effects. Body discs only
+    // need their own radius, including the boosted head and the scale rim.
+    const cam = this.camera;
+    const cullPad = baseRadius * 1.06 + 2;
+    const halfW = this.width * 0.5 / cam.zoom + cullPad;
+    const halfH = this.height * 0.5 / cam.zoom + cullPad;
+    const canSkip = !snake.isPlayer && baseRadius >= 15 && len > 50;
 
-    for (let i = len - 1; i >= 0; ) {
+    for (let i = len - 1; i >= 0; i--) {
       const seg = segments[i];
-      if (
-        seg.x + cullPad >= minX &&
-        seg.x - cullPad <= maxX &&
-        seg.y + cullPad >= minY &&
-        seg.y - cullPad <= maxY
-      ) {
-        const distFromTail = len - 1 - i;
-        let taper = 1;
-        if (distFromTail < taperCount) {
-          const u = (distFromTail + 1) / (taperCount + 1);
-          taper = 0.34 + 0.66 * Math.sin(u * Math.PI * 0.5);
-        }
+      if (Math.abs(seg.x - cam.x) > halfW || Math.abs(seg.y - cam.y) > halfH) continue;
 
-        let segR = baseRadius * taper;
-        if (i === 0) {
-          segR *= 1.06;
-        } else if (boosting) {
-          segR *= 1 + 0.03 * Math.sin(i * 0.55 - time * 20);
-        }
+      const dx = seg.x - focus.x;
+      const dy = seg.y - focus.y;
+      const detailed = snake.isPlayer || dx * dx + dy * dy <= detailRadiusSq;
+      if (!detailed && canSkip && (i & 1) && i > 4 && i < len - taperCount) continue;
 
-        const fill = this._getSegmentColor(colors, pattern, i, len, time, boosting);
-
-        ctx.fillStyle = fill;
-        ctx.beginPath();
-        ctx.arc(seg.x, seg.y, segR, 0, TWO_PI);
-        ctx.fill();
-
-        if (i === 0 || (i % 3) === 0) {
-          ctx.fillStyle = boosting ? 'rgba(255, 255, 255, 0.25)' : 'rgba(255, 255, 255, 0.14)';
-          ctx.beginPath();
-          ctx.arc(seg.x - segR * 0.16, seg.y - segR * 0.18, segR * 0.48, 0, TWO_PI);
-          ctx.fill();
-        }
+      const distFromTail = len - 1 - i;
+      let taper = 1;
+      if (distFromTail < taperCount) {
+        const u = (distFromTail + 1) / (taperCount + 1);
+        taper = 0.34 + 0.66 * Math.sin(u * Math.PI * 0.5);
       }
 
-      if (i === 0) break;
-      const step = (i <= 4 || i >= len - taperCount) ? 1 : bodyStep;
-      i = Math.max(0, i - step);
+      let segR = baseRadius * taper;
+      if (i === 0) {
+        segR *= 1.06;
+      } else if (boosting) {
+        segR *= 1 + 0.03 * Math.sin(i * 0.55 - time * 20);
+      }
+
+      const fill = this._getSegmentColor(colors, pattern, i, len, time, boosting);
+
+      if (snake.isPlayer) {
+        ctx.fillStyle = pal.scaleRim;
+        ctx.beginPath();
+        ctx.arc(seg.x, seg.y, segR + 1.1, 0, TWO_PI);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.arc(seg.x, seg.y, segR, 0, TWO_PI);
+      ctx.fill();
+
+      if (i % (detailed ? 2 : 3) === 0) {
+        ctx.fillStyle = boosting ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.15)';
+        ctx.beginPath();
+        ctx.arc(seg.x - segR * 0.16, seg.y - segR * 0.18, segR * 0.5, 0, TWO_PI);
+        ctx.fill();
+      }
     }
 
     // 4. Expressive eyes tracking snake.targetAngle
