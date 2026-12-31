@@ -17,7 +17,7 @@
   "difficulty.mediumDesc": "Balanced arena with opportunistic scavengers",
   "difficulty.hardDesc": "Ruthless apex hunters, sharp reflexes & traps",
   "skin.themeMatch": "Theme Match",
-  "hud.performance": "%1 FPS  ·  %2 ms  ·  max %3 ms",
+  "hud.performance": "%1 FPS · %2 ms · max %3 ms",
   "hud.score": "SCORE",
   "hud.rank": "RANK",
   "hud.kills": "KILLS",

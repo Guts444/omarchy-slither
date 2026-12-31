@@ -784,7 +784,7 @@ Item {
       anchors.top: statsCard.bottom
       anchors.topMargin: Style.space(6)
       anchors.left: statsCard.left
-      width: Math.max(statsCard.width, performanceText.implicitWidth + Style.space(20))
+      anchors.right: statsCard.right
       height: performanceText.implicitHeight + Style.space(12)
       radius: Math.max(6, Style.cornerRadius)
       color: root.rgba(root.colSurface, 0.88)
@@ -794,6 +794,10 @@ Item {
       Text {
         id: performanceText
         anchors.centerIn: parent
+        width: parent.width - Style.space(16)
+        horizontalAlignment: Text.AlignHCenter
+        fontSizeMode: Text.HorizontalFit
+        minimumPixelSize: 8
         textFormat: Text.PlainText
         text: meter.readout
         font.family: root.fontFamily
