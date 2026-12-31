@@ -87,8 +87,12 @@ const PROFILES = {
 
 // Reusable per-frame scratch buffers to avoid allocations inside 60fps AI ticks.
 const _foodScratch = [];
+const _lootScratch = [];
 const _segScratch = [];
 const _obstacles = [];
+let obstacleCount = 0;
+let bodyCount = 0;
+const predictionTimes = [0.22, 0.44];
 const _rayAngles = [];
 const _rayClearances = [];
 const _raySmoothed = [];
@@ -138,7 +142,7 @@ function getSnakeTurnDynamics(difficultyConfig, snake) {
   return { effectiveSpeed, turnRate, turnRadius };
 }
 
-function getEffectiveLookahead(profile, difficultyConfig, snake) {
+function getEffectiveLookahead(profile, difficultyConfig, snake, turnRadius) {
   const configured = Number.isFinite(difficultyConfig?.hazardLookahead)
     ? difficultyConfig.hazardLookahead
     : profile.defaultLookahead;
@@ -147,7 +151,6 @@ function getEffectiveLookahead(profile, difficultyConfig, snake) {
   if (profile.difficultyId === 'easy') {
     return Math.max(95, configured * speedScale + radiusScale);
   }
-  const { turnRadius } = getSnakeTurnDynamics(difficultyConfig, snake);
   const extraTurnRadius = Math.max(0, turnRadius - 55);
   const turnScale = profile.difficultyId === 'hard' ? 1.4 : 0.9;
   return Math.max(95, configured * speedScale + radiusScale + extraTurnRadius * turnScale);
@@ -220,11 +223,26 @@ function rayDistanceToWall(x, y, ux, uy, effectiveRadius) {
   return Math.max(0, -b + Math.sqrt(disc));
 }
 
+// Each bot consumes the scratch list synchronously before the next one starts.
+function addObstacle(dx, dy, distSq, rSum, minArrivalTime) {
+  let obs = _obstacles[obstacleCount];
+  if (!obs) {
+    obs = {};
+    _obstacles.push(obs);
+  }
+  obstacleCount++;
+  obs.dx = dx;
+  obs.dy = dy;
+  obs.distSq = distSq;
+  obs.rSum = rSum;
+  obs.minArrivalTime = minArrivalTime;
+}
+
 /**
  * Populate `_obstacles` with nearby enemy segment disks and (for Hard) predicted enemy head disks.
  */
 function collectObstacles(snake, context, profile, lookahead) {
-  _obstacles.length = 0;
+  obstacleCount = 0;
   const myRadius = snake.radius || 12;
   const mySpeed =
     snake.speed || (snake.boosting ? BASE_SNAKE_SPEED * BOOST_SPEED_MULTIPLIER : BASE_SNAKE_SPEED);
@@ -256,20 +274,14 @@ function collectObstacles(snake, context, profile, lookahead) {
       }
 
       const rSum = myRadius + (entry.radius || 12) + buffer;
-      _obstacles.push({
-        dx,
-        dy,
-        distSq,
-        rSum,
-        minArrivalTime: 0,
-        isPredicted: false,
-      });
+      addObstacle(dx, dy, distSq, rSum, 0);
     }
   }
 
+  bodyCount = obstacleCount;
+
   // Hard bots project nearby enemy heads forward to anticipate cut-offs and head-on traps.
   if (profile.predictiveHeadAvoid && Array.isArray(context.snakes)) {
-    const predTimes = [0.22, 0.44];
     for (let s = 0; s < context.snakes.length; s++) {
       const other = context.snakes[s];
       if (!other || other.id === snake.id || other.alive === false) continue;
@@ -289,8 +301,8 @@ function collectObstacles(snake, context, profile, lookahead) {
         (other.mass || 30) >= (snake.mass || 30) * 0.85;
       const largerBonus = isDangerousOrBoosting ? 14 : 4;
 
-      for (let p = 0; p < predTimes.length; p++) {
-        const t = predTimes[p];
+      for (let p = 0; p < predictionTimes.length; p++) {
+        const t = predictionTimes[p];
         const px = baseDx + vx * t;
         const py = baseDy + vy * t;
         const distSq = px * px + py * py;
@@ -302,14 +314,7 @@ function collectObstacles(snake, context, profile, lookahead) {
         // Crossing ahead of the predicted spot well before the enemy arrives is a valid cut-off,
         // whereas arriving near or after `t` means head-on impact or hitting their trailing body.
         const minHitDist = Math.max(0, mySpeed * (t - 0.14));
-        _obstacles.push({
-          dx: px,
-          dy: py,
-          distSq,
-          rSum,
-          minArrivalTime: minHitDist,
-          isPredicted: true,
-        });
+        addObstacle(px, py, distSq, rSum, minHitDist);
       }
     }
   }
@@ -324,7 +329,7 @@ function measureRayClearance(snake, ux, uy, maxDist, effectiveWallRadius) {
     rayDistanceToWall(snake.x, snake.y, ux, uy, effectiveWallRadius)
   );
 
-  for (let i = 0; i < _obstacles.length; i++) {
+  for (let i = 0; i < obstacleCount; i++) {
     const obs = _obstacles[i];
     const proj = obs.dx * ux + obs.dy * uy;
     if (proj <= -obs.rSum || proj - obs.rSum >= minClearance) continue;
@@ -334,7 +339,7 @@ function measureRayClearance(snake, ux, uy, maxDist, effectiveWallRadius) {
     if (perpSq >= rSq) continue;
 
     const hitDist = Math.max(0, proj - Math.sqrt(rSq - perpSq));
-    if (obs.isPredicted && hitDist < obs.minArrivalTime) {
+    if (hitDist < obs.minArrivalTime) {
       continue;
     }
     if (hitDist < minClearance) {
@@ -571,7 +576,8 @@ function findBestFoodTarget(snake, aiState, context, profile) {
   const lootMultiplier = isScavenger ? profile.lootBias * 1.35 : profile.lootBias;
 
   // Precompute local cluster value for loot orbs (bounded scan over loot orbs in search radius).
-  const lootItems = [];
+  const lootItems = _lootScratch;
+  lootItems.length = 0;
   if (!isEasy) {
     for (let i = 0; i < _foodScratch.length; i++) {
       const f = _foodScratch[i];
@@ -632,21 +638,24 @@ function findBestFoodTarget(snake, aiState, context, profile) {
       effectiveValue = (food.value || 1) * lootMultiplier + sum * profile.clusterBonusFactor * lootMultiplier;
     }
 
-    // Penalize food sitting directly adjacent to enemy body segments or large enemy heads.
+    // Proximity penalties only lower a score. Most pellets cannot win even
+    // without a penalty, so avoid testing them against every nearby segment.
+    const cost = dist + 95 + turnCost * 105;
+    if (effectiveValue / cost <= bestScore) continue;
+    const dangerR = isCautious ? 135 : 90;
     let threatPenalty = 1.0;
-    for (let o = 0; o < _obstacles.length; o++) {
+    for (let o = 0; o < bodyCount; o++) {
       const obs = _obstacles[o];
-      if (obs.isPredicted) continue;
       const odx = obs.dx - dx;
       const ody = obs.dy - dy;
       const sepSq = odx * odx + ody * ody;
-      const dangerR = isCautious ? 135 : 90;
       if (sepSq < dangerR * dangerR) {
         threatPenalty *= isCautious ? 0.2 : 0.48;
+        if ((effectiveValue * threatPenalty) / cost <= bestScore) break;
       }
     }
 
-    const score = (effectiveValue * threatPenalty) / (dist + 95 + turnCost * 105);
+    const score = (effectiveValue * threatPenalty) / cost;
     if (score > bestScore) {
       bestScore = score;
       bestFood = food;
@@ -925,7 +934,7 @@ export function computeAISteering(snake, context = {}) {
   const smoothDt = rawDt > 0 ? rawDt : 1 / 60;
   const dynamics = getSnakeTurnDynamics(diffConfig, snake);
   context._turnRadius = dynamics.turnRadius;
-  const lookahead = getEffectiveLookahead(profile, diffConfig, snake);
+  const lookahead = getEffectiveLookahead(profile, diffConfig, snake, dynamics.turnRadius);
   const arenaRadius = context.arenaRadius || 3600;
   const boostChance = Number.isFinite(diffConfig.boostChance)
     ? diffConfig.boostChance
@@ -958,8 +967,9 @@ export function computeAISteering(snake, context = {}) {
   if (shouldThink) {
     aiState.decisionTimer = getReactionSeconds(profile, diffConfig) * (0.85 + nextRand(aiState) * 0.3);
 
-    const foodTarget = findBestFoodTarget(snake, aiState, context, profile);
     const coilTarget = profile.canCoil ? findCoilTarget(snake, aiState, context, profile) : null;
+    const committedCoil = coilTarget && (aiState.personality === 'coiler' || aiState.personality === 'apex');
+    const foodTarget = committedCoil ? null : findBestFoodTarget(snake, aiState, context, profile);
     const interceptTarget =
       profile.canCutOff && !coilTarget ? findInterceptTarget(snake, aiState, context, profile) : null;
 
@@ -967,8 +977,7 @@ export function computeAISteering(snake, context = {}) {
 
     // Priority arbitration by difficulty & personality:
     if (profile.difficultyId === 'hard') {
-      const preferCoil =
-        coilTarget && (aiState.personality === 'coiler' || aiState.personality === 'apex' || !hasBigLoot);
+      const preferCoil = committedCoil || (coilTarget && !hasBigLoot);
       const preferIntercept =
         interceptTarget &&
         (!hasBigLoot || aiState.personality === 'interceptor' || interceptTarget.distToTarget < 260) &&

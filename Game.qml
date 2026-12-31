@@ -122,8 +122,8 @@ Item {
   property bool useKeyboardSteer: false
   property real _lastMouseX: -1
   property real _lastMouseY: -1
-  property int _minimapCounter: 0
-  property int _hudCounter: 0
+  property real _minimapElapsed: 0
+  property real _hudElapsed: 0
 
   readonly property var difficultiesList: [
     { id: "easy", labelKey: "difficulty.easy", descKey: "difficulty.easyDesc" },
@@ -187,6 +187,7 @@ Item {
     _lastMouseX = -1
     _lastMouseY = -1
     _renderer.resetCamera()
+    _minimapElapsed = 1 / 16
     _engine.startNewGame({
       playerName: cleanName,
       difficultyId: root.selectedDifficultyId,
@@ -291,15 +292,16 @@ Item {
       }
     }
 
-    _hudCounter = (_hudCounter + 1) % 10
-    if (_hudCounter === 0 || state.mode !== root.mode) {
+    // Keep HUD and radar work independent of the monitor refresh rate.
+    _hudElapsed += dt
+    if (_hudElapsed >= 1 / 8 || state.mode !== root.mode) {
+      _hudElapsed %= 1 / 8
       syncHudFromState(state)
     }
 
-    arenaCanvas.requestPaint()
-
-    _minimapCounter = (_minimapCounter + 1) % 4
-    if (_minimapCounter === 0 && (state.mode === "playing" || state.mode === "paused")) {
+    _minimapElapsed += dt
+    if (_minimapElapsed >= 1 / 16 && state.mode === "playing") {
+      _minimapElapsed %= 1 / 16
       minimapCanvas.requestPaint()
     }
   }
@@ -377,25 +379,6 @@ Item {
     }
 
     root.summaryData = state.summary || null
-  }
-
-  // ------------------------------------------------------------- frame loop
-
-  FrameAnimation {
-    running: root.autoRun && root.visible && root.mode !== "paused"
-
-    // Average out early/late callbacks without buffering input or locking to 60 Hz.
-    // Seed each activation from the display so time spent hidden never moves the snake.
-    property real stepSeconds: 0
-    onRunningChanged: stepSeconds = 0
-    onTriggered: {
-      if (stepSeconds === 0) {
-        stepSeconds = 1 / (root.Screen.refreshRate || 60)
-      } else if (frameTime > 0 && isFinite(frameTime)) {
-        stepSeconds += (Math.min(frameTime, 0.05) - stepSeconds) * 0.25
-      }
-      root.stepFrame(stepSeconds)
-    }
   }
 
   // --------------------------------------------------------------- keyboard
@@ -512,9 +495,42 @@ Item {
     id: arenaCanvas
     anchors.fill: parent
     renderTarget: Canvas.Image
-    renderStrategy: Canvas.Immediate
+    renderStrategy: Canvas.Threaded
 
-    onPaint: {
+    // FrameAnimation can run on a different clock from the game window when
+    // the shell has multiple surfaces. Simulate and draw once per canvas frame.
+    readonly property bool animating: available && visible && root.autoRun && root.mode !== "paused" && !!root._engine
+    property int pendingFrame: -1
+    property real lastTimestamp: 0
+    property real stepSeconds: 0
+
+    onAnimatingChanged: {
+      if (animating) {
+        lastTimestamp = 0
+        stepSeconds = 1 / (root.Screen.refreshRate || 60)
+        pendingFrame = requestAnimationFrame(drawFrame)
+      } else if (pendingFrame !== -1) {
+        cancelRequestAnimationFrame(pendingFrame)
+        pendingFrame = -1
+      }
+    }
+
+    function drawFrame(timestamp) {
+      pendingFrame = -1
+      if (!animating) return
+      var elapsed = timestamp - lastTimestamp
+      if (lastTimestamp && elapsed > 0) {
+        stepSeconds += (Math.min(elapsed, 50) / 1000 - stepSeconds) * 0.25
+      }
+      lastTimestamp = timestamp
+      root.stepFrame(stepSeconds)
+      drawArena()
+      if (animating) pendingFrame = requestAnimationFrame(drawFrame)
+    }
+
+    // Non-animated repaints (resize, paused theme change) only draw.
+    onPaint: drawArena()
+    function drawArena() {
       var ctx = getContext("2d")
       if (!ctx || !root._renderer || !root._latestState) return
       root._renderer.render(ctx, width, height, root._latestState, root.arenaTheme)

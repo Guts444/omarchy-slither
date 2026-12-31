@@ -120,10 +120,11 @@ export class Snake {
 
     // Populate oldest tail point first, ending at head.
     for (let i = count + 1; i >= 0; i--) {
-      this._path[count + 1 - i] = {
-        x: this.x + backX * i * SEGMENT_SPACING,
-        y: this.y + backY * i * SEGMENT_SPACING,
-      };
+      const x = this.x + backX * i * SEGMENT_SPACING;
+      const y = this.y + backY * i * SEGMENT_SPACING;
+      const index = count + 1 - i;
+      const prev = this._path[index - 1];
+      this._path[index] = { x, y, distance: prev ? Math.hypot(x - prev.x, y - prev.y) : 0 };
     }
 
     for (let i = 0; i < count; i++) {
@@ -181,16 +182,17 @@ export class Snake {
     this.x += Math.cos(this.angle) * this.speed * dt;
     this.y += Math.sin(this.angle) * this.speed * dt;
 
-    // Record new head point on the spine path if moved meaningfully.
-    const lastPathPoint = this._path[this._path.length - 1];
-    if (
-      !lastPathPoint ||
-      Math.hypot(this.x - lastPathPoint.x, this.y - lastPathPoint.y) > 0.01
-    ) {
-      this._path.push({ x: this.x, y: this.y });
+    // Cache the incoming edge length once. High refresh rates produce many
+    // small edges, all of which would otherwise be measured again every frame.
+    const last = this._path[this._path.length - 1];
+    const distance = Math.hypot(this.x - last.x, this.y - last.y);
+    if (distance > 0.01) {
+      this._path.push({ x: this.x, y: this.y, distance });
     } else {
-      lastPathPoint.x = this.x;
-      lastPathPoint.y = this.y;
+      const prev = this._path[this._path.length - 2];
+      last.x = this.x;
+      last.y = this.y;
+      last.distance = Math.hypot(this.x - prev.x, this.y - prev.y);
     }
 
     // Drain mass while boosting and emit boost trail orbs behind the tail.
@@ -262,7 +264,7 @@ export class Snake {
       const prev = this._path[pIdx - 1];
       const dx = prev.x - cur.x;
       const dy = prev.y - cur.y;
-      const segLen = Math.hypot(dx, dy);
+      const segLen = cur.distance;
 
       if (segLen > 1e-6) {
         lastDirX = dx / segLen;
