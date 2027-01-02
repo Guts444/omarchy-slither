@@ -16,6 +16,9 @@ import {
 
 const TWO_PI = Math.PI * 2;
 const MAX_DT = 0.05;
+const MAX_FOODS = 1200;
+const LOOT_LIFETIME_SECONDS = 40;
+const BOOST_ORB_LIFETIME_SECONDS = 25;
 const MAX_PARTICLES = 280;
 const MAX_KILL_FEED = 8;
 
@@ -328,6 +331,7 @@ export class GameEngine {
             radius: 4.8,
             isLoot: false,
             color: orb.color,
+            expiresAt: this.time + BOOST_ORB_LIFETIME_SECONDS,
           });
           newlyEmittedBoostOrbs.push(food);
         }
@@ -342,8 +346,11 @@ export class GameEngine {
       }
     }
 
-    // 2. Food magnet pull & orb consumption.
+    // 2. Food expiry, magnet pull & orb consumption.
     let foodDirty = newlyEmittedBoostOrbs.length > 0;
+    if (this._expireFood()) {
+      foodDirty = true;
+    }
     for (let i = 0; i < this.snakes.length; i++) {
       const snake = this.snakes[i];
       if (!snake.alive) continue;
@@ -414,6 +421,9 @@ export class GameEngine {
     if (deaths.size > 0 || spawnedBots) {
       this._rebuildSegmentGrid();
     }
+    if (this._enforceFoodCap()) {
+      foodDirty = true;
+    }
     if (foodDirty) {
       this._rebuildFoodGrid();
     }
@@ -472,7 +482,7 @@ export class GameEngine {
     this.segmentGrid.clear();
   }
 
-  _createFood({ x, y, value, radius, isLoot, color }) {
+  _createFood({ x, y, value, radius, isLoot, color, expiresAt = null }) {
     // Keep orbs safely inside the circular boundary.
     const maxR = this.arenaRadius - 24;
     const dist = Math.hypot(x, y);
@@ -493,6 +503,7 @@ export class GameEngine {
       isLoot: Boolean(isLoot),
       color: color || FOOD_PALETTE[Math.floor(this.rng() * FOOD_PALETTE.length)],
       pulsePhase: this.rng() * TWO_PI,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
       _eaten: false,
     };
   }
@@ -513,7 +524,7 @@ export class GameEngine {
   }
 
   _spawnInitialFood() {
-    const target = this.difficulty.foodCount;
+    const target = Math.min(this.difficulty.foodCount, MAX_FOODS);
     for (let i = 0; i < target; i++) {
       this._spawnAmbientPellet();
     }
@@ -524,13 +535,48 @@ export class GameEngine {
     for (let i = 0; i < this.foods.length; i++) {
       if (!this.foods[i].isLoot) ambientCount++;
     }
+    const target = Math.min(this.difficulty.foodCount, MAX_FOODS);
     let added = false;
-    while (ambientCount < this.difficulty.foodCount) {
+    while (ambientCount < target && this.foods.length < MAX_FOODS) {
       this._spawnAmbientPellet();
       ambientCount++;
       added = true;
     }
     return added;
+  }
+
+  _expireFood() {
+    let expired = false;
+    for (let i = 0; i < this.foods.length; i++) {
+      const f = this.foods[i];
+      if (!f._eaten && f.expiresAt !== null && this.time >= f.expiresAt) {
+        f._eaten = true;
+        expired = true;
+      }
+    }
+    return expired;
+  }
+
+  _enforceFoodCap() {
+    if (this.foods.length <= MAX_FOODS) return false;
+
+    let excess = this.foods.length - MAX_FOODS;
+    for (let i = 0; i < this.foods.length && excess > 0; i++) {
+      const f = this.foods[i];
+      if (!f._eaten && (f.isLoot || f.expiresAt !== null)) {
+        f._eaten = true;
+        excess--;
+      }
+    }
+    for (let i = 0; i < this.foods.length && excess > 0; i++) {
+      const f = this.foods[i];
+      if (!f._eaten) {
+        f._eaten = true;
+        excess--;
+      }
+    }
+    this._pruneEatenFood();
+    return true;
   }
 
   _pruneEatenFood() {
@@ -867,6 +913,7 @@ export class GameEngine {
           radius: orbRadius,
           isLoot: true,
           color: colors[i % colors.length],
+          expiresAt: this.time + LOOT_LIFETIME_SECONDS,
         })
       );
     }

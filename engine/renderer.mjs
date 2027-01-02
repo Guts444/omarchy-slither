@@ -657,6 +657,15 @@ export class GameRenderer {
         continue;
       }
 
+      let fade = 1;
+      if (f.expiresAt !== null && f.expiresAt !== undefined) {
+        const remaining = f.expiresAt - time;
+        if (remaining <= 0) continue;
+        if (remaining < 3) {
+          fade = remaining / 3;
+        }
+      }
+
       const isLoot = Boolean(f.isLoot);
       const phase =
         f.pulsePhase !== undefined
@@ -675,14 +684,14 @@ export class GameRenderer {
       const color = f.color || (isLoot ? pal.warning : pal.accent);
 
       // Soft outer halo
-      ctx.globalAlpha = isLoot ? haloAlphaLoot : haloAlphaNorm;
+      ctx.globalAlpha = (isLoot ? haloAlphaLoot : haloAlphaNorm) * fade;
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.arc(ox, oy, baseR * 1.95 * pulse, 0, TWO_PI);
       ctx.fill();
 
       // Solid glowing core
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = fade;
       ctx.beginPath();
       ctx.arc(ox, oy, baseR * pulse, 0, TWO_PI);
       ctx.fill();
@@ -690,7 +699,7 @@ export class GameRenderer {
       // Specular center dot (loot or larger pellets)
       if (isLoot || baseR >= 5) {
         ctx.fillStyle = '#ffffff';
-        ctx.globalAlpha = pal.isDark ? 0.88 : 0.76;
+        ctx.globalAlpha = (pal.isDark ? 0.88 : 0.76) * fade;
         ctx.beginPath();
         ctx.arc(ox, oy, baseR * 0.42 * pulse, 0, TWO_PI);
         ctx.fill();
